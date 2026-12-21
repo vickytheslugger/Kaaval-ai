@@ -1,0 +1,38 @@
+﻿# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/.venv/
+*.egg-info/
+.pytest_cache/
+
+# Node / React Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# Forensic Evidence, Generated Legal Packs & Real Citizen Complaints (NEVER commit)
+evidence/
+backend/evidence/
+evidence_vault/
+generated_docs/
+backend/generated_docs/
+*.docx
+*.pdf
+*.xlsx
+!sample_data/*.xlsx
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

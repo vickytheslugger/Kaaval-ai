@@ -1,0 +1,66 @@
+thresholds:
+  low_max: 25
+  medium_max: 50
+  high_max: 75
+
+fraud_categories:
+  - "Phishing website"
+  - "Fake website"
+  - "Impersonation website"
+  - "Fake government website"
+  - "Fake banking/financial website"
+  - "Fake investment/trading website"
+  - "Fake loan website"
+  - "Fake job/recruitment website"
+  - "Fake e-commerce/shopping website"
+  - "Fake customer-care/support website"
+  - "Fake service-provider website"
+  - "Fake social-media/login page"
+  - "Malware/malicious download website"
+  - "Scam/fraud landing page"
+  - "Gambling/betting-related website"
+  - "Illegal content website"
+  - "Fraudulent payment website"
+  - "Cryptocurrency/virtual-asset scam website"
+  - "Other cyber-fraud website"
+  - "Suspicious website - category undetermined"
+  - "Benign/legitimate website"
+
+payment_red_flags:
+  - { id: "PAY_01", label: "Anonymous fund transfer mechanism", weight: 9 }
+  - { id: "PAY_02", label: "Personal/individual bank account for commercial claim", weight: 10 }
+  - { id: "PAY_03", label: "Payment to unrelated third-party account", weight: 9 }
+  - { id: "PAY_04", label: "UPI ID inconsistent with claimed business/entity", weight: 9 }
+  - { id: "PAY_05", label: "Multiple unrelated UPI IDs or accounts", weight: 8 }
+  - { id: "PAY_06", label: "Payment link redirects to unknown/suspicious domain", weight: 9 }
+  - { id: "PAY_07", label: "Suspicious or unidentified payment gateway", weight: 8 }
+  - { id: "PAY_08", label: "Illegal or unauthorised payment gateway integration", weight: 10 }
+  - { id: "PAY_09", label: "Payment gateway and domain mismatch", weight: 8 }
+  - { id: "PAY_10", label: "Payment page hosted on different suspicious domain", weight: 8 }
+  - { id: "PAY_11", label: "Cryptocurrency-only or hard-to-trace payment request", weight: 9 }
+  - { id: "PAY_12", label: "Payment requested via gift cards/vouchers", weight: 9 }
+  - { id: "PAY_13", label: "QR code with unidentified beneficiary information", weight: 7 }
+  - { id: "PAY_14", label: "Payment method inconsistent with claimed business", weight: 7 }
+  - { id: "PAY_15", label: "Repeated changes in payment identifiers", weight: 8 }
+  - { id: "PAY_16", label: "Payment details embedded in images/text instead of recognised gateway", weight: 7 }
+
+website_red_flags:
+  - { id: "DOM_01", category: "Domain", label: "Domain recently registered (< 30 days)", weight: 8 }
+  - { id: "DOM_02", category: "Domain", label: "WHOIS privacy-protected or unavailable", weight: 4 }
+  - { id: "DOM_03", category: "Domain", label: "Look-alike or typosquatted domain", weight: 10 }
+  - { id: "DOM_04", category: "Domain", label: "Hosted on known malicious IP/ASN or shared scam cluster", weight: 9 }
+  - { id: "DOM_05", category: "Domain", label: "Suspicious/self-signed or very short-lived SSL cert", weight: 6 }
+  - { id: "CNT_01", category: "Content", label: "Fake government/banking/institutional identity", weight: 10 }
+  - { id: "CNT_02", category: "Content", label: "Unrealistic returns, offers, or urgent payment demands", weight: 7 }
+  - { id: "CNT_03", category: "Content", label: "Credential harvesting / fake login form detected", weight: 10 }
+  - { id: "CNT_04", category: "Content", label: "Suspicious multi-hop redirects", weight: 6 }
+  - { id: "COR_01", category: "Correlation", label: "Confirmed blacklist match", weight: 10 }
+  - { id: "COR_02", category: "Correlation", label: "Linked to previous NCRP complaints", weight: 9 }
+  - { id: "COR_03", category: "Correlation", label: "Previous blocking/takedown action on related infra", weight: 9 }
+  - { id: "COR_04", category: "Correlation", label: "Repeated payment identifier across multiple scams", weight: 10 }
+
+threat_feeds:
+  - { name: "TN_Police_Internal_Blocklist", enabled: true, reliability: 1.00 }
+  - { name: "URLhaus", enabled: true, reliability: 0.90 }
+  - { name: "PhishTank", enabled: true, reliability: 0.85 }
+  - { name: "OpenPhish", enabled: true, reliability: 0.85 }

@@ -1,0 +1,70 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: kaaval_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - zone_a_offline_net
+
+  redis:
+    image: redis:8.6-alpine
+    container_name: kaaval_redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    networks:
+      - zone_a_offline_net
+
+  mock-scams:
+    build: ./sandbox-worker
+    container_name: kaaval_mock_scams
+    restart: unless-stopped
+    command: ["python3", "-u", "mock_scam_server.py"]
+    networks:
+      - zone_b_egress_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  zone_b_sandbox:
+    build: ./sandbox-worker
+    container_name: kaaval_zone_b_sandbox
+    restart: unless-stopped
+    environment:
+      ALLOWED_DEMO_HOST: mock-scams
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./evidence_store:/app/evidence_store
+    networks:
+      - zone_b_egress_net
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 256
+
+networks:
+  zone_a_offline_net:
+    driver: bridge
+  zone_b_egress_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:

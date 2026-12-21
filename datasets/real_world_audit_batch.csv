@@ -1,0 +1,11 @@
+Acknowledgement_No,Language,Crime_Additional_Information,Suspect_Details
+REAL_PHISH_2026_01,EN,Received SMS claiming my bank KYC expired and asking me to verify on http://www.hepislot88.co/. Money Rs 18500 debited after login.,Unknown caller +91-9876543210
+REAL_PHISH_2026_02,TA,வங்கி KYC உடனே அப்டேட் செய்ய https://4sytelending.uk/feder.php லிங்கை கிளிக் செய்ய சொன்னார்கள். ரூ 24000 போய்விட்டது.,WhatsApp +91-9123456789
+REAL_PHISH_2026_03,TANGLISH,"Bro Telegram la part-time YouTube like task nu solli http://kervmari-rulvuko-cu12.pages.dev/ open panna sonnanga, Rs 5000 UPI anupinen return varala.",Telegram @task_admin_pay
+REAL_PHISH_2026_04,EN,Caller impersonating TRAI/Police threatened Digital Arrest and sent verification form link http://sign-in-to-xfinity-7653.weebly.com/.,Skype ID: cyber_officer_hq
+REAL_PHISH_2026_05,TANGLISH,"Courier delivery hold aagiduchu nu SMS vanthuchu, https://achadinhosdablack.shop/produto/produto-82d07514b323/?utm_sourc la Rs 10 pay panna sonnanga, card details eduthutanga.",SMS sender VM-BLUDRT
+REAL_BENIGN_2026_01,EN,I checked my electricity bill status on https://www.tangedco.org successfully.,
+REAL_BENIGN_2026_02,EN,Visited https://www.tnpolice.gov.in to read cyber safety guidelines.,
+REAL_BENIGN_2026_03,EN,Logged into https://www.zoho.com for official business mail.,
+REAL_BENIGN_2026_04,TA,ரயில் டிக்கெட் முன்பதிவு செய்ய https://www.irctc.co.in இணையதளத்தை பயன்படுத்தினேன்.,
+REAL_BENIGN_2026_05,TANGLISH,Official bank portal https://www.sbi.co.in la than balance check pannen.,
