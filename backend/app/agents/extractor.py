@@ -50,8 +50,8 @@ def regex_extract(text: str) -> Dict[str, List[str]]:
     # Emails (contains a dot after @)
     emails = re.findall(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", clean)
 
-    # UPI IDs (Indian VPA format: no dot after @)
-    upi_ids = re.findall(r"\b[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z]{2,24}(?![.\-a-zA-Z0-9])", clean)
+    # UPI IDs (Indian VPA format: no dot-tld after @, allows sentence-ending period)
+    upi_ids = re.findall(r"\b[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z]{2,24}(?!(?:\.[a-zA-Z0-9]|[\-a-zA-Z0-9]))", clean)
     upi_ids = [u for u in upi_ids if u not in emails]
 
     # Indian mobile numbers

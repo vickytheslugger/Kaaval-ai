@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import io
 import json
 from typing import Optional
@@ -14,15 +16,41 @@ from backend.app.auth import (
     require_roles,
     revoke_token,
 )
+from backend.app.cache.redis_client import get_redis_status
 from backend.app.db.connection import get_db_conn
+from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators
 from backend.app.agents.correlator import correlate_indicator
 from backend.app.agents.workflow import run_agentic_investigation
+from backend.app.monitoring.domain_monitor import (
+    get_monitoring_status,
+    list_monitoring_history,
+    monitor_scheduler_loop,
+    run_monitoring_cycle,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_schema_migrations()
+    stop_event = asyncio.Event()
+    monitor_task = asyncio.create_task(monitor_scheduler_loop(stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
+
 
 app = FastAPI(
     title="Kaaval-AI — Zone A Investigation Core",
     version="1.0.0",
     description="Agentic Cyber Patrolling, Transaction Intelligence & Evidence Generation API",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -40,7 +68,12 @@ def health_check():
             cur.execute("SELECT COUNT(*) AS tables FROM information_schema.tables WHERE table_schema='public';")
             count = cur.fetchone()["tables"]
         conn.close()
-        return {"status": "ok", "zone": "Zone A (Offline Core)", "postgres_tables": count}
+        return {
+            "status": "ok",
+            "zone": "Zone A (Offline Core)",
+            "postgres_tables": count,
+            "redis": get_redis_status(),
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -291,6 +324,7 @@ def list_indicators(limit: int = 100):
     finally:
         conn.close()
 from backend.app.graph.transaction_intel import analyze_transaction_graph
+from backend.app.graph.fraud_ring import build_fraud_ring_graph
 from backend.app.agents.zone_b_client import collect_via_zone_b
 from backend.app.agents.correlator import check_typosquat
 from backend.app.scoring.risk_engine import evaluate_dual_risk
@@ -298,6 +332,17 @@ from backend.app.scoring.risk_engine import evaluate_dual_risk
 @app.get("/api/graph/transactions")
 def get_transaction_graph():
     return analyze_transaction_graph()
+
+
+@app.get("/api/graph/fraud-ring")
+def get_fraud_ring_graph(
+    syndicates_only: bool = Query(False, description="Return only multi-complaint Syndicate Clusters"),
+    include_transactions: bool = Query(True, description="Include uploaded UPI/IMPS transaction edges when present"),
+):
+    return build_fraud_ring_graph(
+        syndicates_only=syndicates_only,
+        include_transactions=include_transactions,
+    )
 
 from fastapi import UploadFile, File, HTTPException
 from typing import Optional
@@ -383,6 +428,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 correlation_status=row["correlation_status"],
                 blacklist_status=row["blacklist_status"],
                 use_llm=use_llm,
+                force_rescan=force_rescan,
             )
             results.append(assessment)
 
@@ -392,9 +438,13 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
 
     if results:
         analyze_transaction_graph()
+    cache_hits = sum(1 for r in results if r.get("cache_hit"))
     return {
         "domains_evaluated": len(results),
         "incremental_mode": not force_rescan,
+        "force_rescan": force_rescan,
+        "cache_hits": cache_hits,
+        "cache_misses": len(results) - cache_hits,
         "orchestrator": "LangGraph (TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent)",
         "assessments": results,
     }
@@ -586,6 +636,7 @@ from fastapi.responses import FileResponse
 from backend.app.legal.doc_generator import (
     generate_section_79_notice,
     generate_section_63_bsa_certificate,
+    generate_section_94_bnss_notice,
     generate_bnss_freeze_draft,
 )
 
@@ -698,7 +749,7 @@ def generate_legal_pack(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT r.*, c.ncrp_complaint_id, i.normalized_value AS domain,
+                SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, i.normalized_value AS domain,
                        e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
                        e.domain_intel, e.screenshot_sha256, e.html_sha256,
                        e.prev_record_hash, e.record_hash, e.captured_at
@@ -721,13 +772,32 @@ def generate_legal_pack(
                     detail="Human-in-the-Loop Gate: Investigating Officer must confirm this assessment before generating statutory drafts.",
                 )
 
+            cur.execute(
+                """
+                SELECT indicator_type, normalized_value
+                FROM indicators
+                WHERE complaint_id = %s
+                  AND indicator_type IN ('upi_id', 'phone', 'bank_acc', 'email')
+                ORDER BY first_seen ASC
+                """,
+                (rec["complaint_uuid"],),
+            )
+            linked_rows = cur.fetchall()
+
             dom_intel = rec["domain_intel"] or {}
             payload = dict(rec)
             payload["final_category"] = rec["officer_final_category"] or rec["ai_fraud_type"]
             payload["hosting_ip"] = dom_intel.get("ip")
             payload["registrar"] = dom_intel.get("registrar")
+            payload["asn"] = dom_intel.get("asn")
+            payload["hosting_provider"] = dom_intel.get("hosting_provider")
+            payload["linked_upi_ids"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "upi_id"]
+            payload["linked_phones"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "phone"]
+            payload["linked_bank_accounts"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "bank_acc"]
+            payload["linked_emails"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "email"]
 
             sec63_path = generate_section_63_bsa_certificate(payload)
+            sec94_path = generate_section_94_bnss_notice(payload)
             bnss_path = generate_bnss_freeze_draft(payload)
             sec79_path = None
             sec79_status = "Pending Nodal Officer (DIG) Approval"
@@ -742,6 +812,7 @@ def generate_legal_pack(
                 "generated_documents": {
                     "section_79_3b_notice": sec79_path,
                     "section_63_4c_bsa_certificate": sec63_path,
+                    "section_94_bnss_notice": sec94_path,
                     "optional_bnss_freeze_draft": bnss_path,
                 },
             }
@@ -1124,55 +1195,38 @@ def verify_evidence_chain():
     finally:
         conn.close()
 
+@app.post("/api/monitor/run")
+def trigger_domain_monitoring(
+    domain: Optional[str] = Query(None, description="Optional single domain to re-check"),
+    limit: int = Query(25, ge=1, le=100, description="Max active/flagged domains to check"),
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+):
+    """Run live Zone B drift check on active/flagged domains and store snapshots in PostgreSQL (Req p)."""
+    return run_monitoring_cycle(trigger_source="manual", domain=domain, limit=limit)
+
+
+@app.get("/api/monitor/status")
+def monitoring_status():
+    """Return Redis cache status, scheduler settings, and aggregate drift counts."""
+    return get_monitoring_status()
+
+
+@app.get("/api/monitor/history")
+def monitoring_history(
+    domain: Optional[str] = Query(None),
+    drift_only: bool = Query(False),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Return historical domain monitoring snapshots and drift alerts."""
+    return list_monitoring_history(domain=domain, drift_only=drift_only, limit=limit)
+
+
 @app.post("/api/monitor/check-drift")
 def check_monitored_drift(
     current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
 ):
-    """Periodic monitoring check for active/high-risk domains (Req p): detects content/hash drift."""
-    from backend.app.agents.zone_b_client import DEMO_TARGET_MAP, ZONE_B_URL
-    import httpx
-    conn = get_db_conn()
-    drift_events = []
-    try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT DISTINCT ON (i.normalized_value)
-                    i.normalized_value AS domain,
-                    e.html_sha256 AS baseline_html_hash,
-                    e.http_status AS baseline_status,
-                    e.captured_at
-                FROM evidence_vault e
-                JOIN indicators i ON i.id = e.indicator_id
-                WHERE i.normalized_value = ANY(%s)
-                ORDER BY i.normalized_value, e.captured_at DESC
-            """, (list(DEMO_TARGET_MAP.keys()),))
-            baselines = cur.fetchall()
-
-        with httpx.Client(timeout=20.0) as client:
-            for b in baselines:
-                dom = b["domain"]
-                resp = client.post(f"{ZONE_B_URL}/collect", json={"url": DEMO_TARGET_MAP[dom], "domain": dom})
-                live = resp.json()
-                status_changed = live.get("http_status") != b["baseline_status"]
-                content_changed = live.get("html_sha256") != b["baseline_html_hash"]
-                drift_events.append({
-                    "domain": dom,
-                    "status": "DRIFT_DETECTED" if (status_changed or content_changed) else "STABLE",
-                    "baseline_http": b["baseline_status"],
-                    "live_http": live.get("http_status"),
-                    "content_changed": content_changed,
-                    "checked_at": live.get("captured_at"),
-                })
-
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO audit_log (actor, action, entity_type, details) VALUES (%s, %s, %s, %s)",
-                ("KAAVAL_MONITOR", "PERIODIC_DRIFT_CHECK", "domain_watchlist", json.dumps(drift_events)),
-            )
-        conn.commit()
-        return {"monitored_domains": len(drift_events), "results": drift_events}
-    finally:
-        conn.close()
+    """Legacy alias delegating to the unified domain monitoring worker (Req p)."""
+    return run_monitoring_cycle(trigger_source="manual_legacy")
 
 
 @app.delete("/api/complaints/{ncrp_complaint_id:path}")

@@ -67,8 +67,8 @@ def generate_section_63_bsa_certificate(record: dict) -> str:
 
 def generate_bnss_freeze_draft(record: dict) -> str:
     doc = Document()
-    doc.add_heading("DRAFT REQUEST FOR DEBIT FREEZE / LIEN MARKING (SUBJECT TO LEGAL VALIDATION)", level=1)
-    doc.add_paragraph("Reference: Investigation under Sections 106 / 107 of the Bharatiya Nagarik Suraksha Sanhita (BNSS), 2023")
+    doc.add_heading("SECTION 106 BNSS, 2023 — DRAFT REQUEST FOR ACCOUNT DEBIT FREEZE / LIEN MARKING", level=1)
+    doc.add_paragraph("Reference: Investigation under Sections 106 / 107 of the Bharatiya Nagarik Suraksha Sanhita (BNSS), 2023 (Subject to Legal Validation)")
     doc.add_paragraph(f"Complaint ID: {record['ncrp_complaint_id']} | Target Scam Domain: {record['domain']}")
     doc.add_paragraph(
         "Note: This draft is generated strictly as an investigative aid following NetworkX transaction pattern analysis "
@@ -80,5 +80,96 @@ def generate_bnss_freeze_draft(record: dict) -> str:
     doc.add_paragraph("\nAuthorised Investigating Officer: ______________________")
 
     out_path = f"templates/generated/BNSS_Freeze_Draft_{record['domain'].replace('.', '_')}.docx"
+    doc.save(out_path)
+    return out_path
+
+
+def generate_section_94_bnss_notice(record: dict) -> str:
+    """Generate a Section 94 BNSS 2023 Notice for Production of Records (KYC, Bank Statements, IP & CDR Logs)."""
+    doc = Document()
+    now_utc = datetime.now(timezone.utc)
+    safe_domain = record["domain"].replace(".", "_")
+
+    doc.add_heading("OFFICE OF THE SUPERINTENDENT OF POLICE — CYBER CRIME WING", level=1)
+    doc.add_paragraph(
+        "NOTICE / SUMMONS UNDER SECTION 94 OF THE BHARATIYA NAGARIK SURAKSHA SANHITA (BNSS), 2023"
+    )
+    doc.add_paragraph(
+        "(Notice to Produce Documents, Electronic Records, KYC, Bank Statements, IP Access & CDR/SDR Logs)"
+    )
+    doc.add_paragraph(f"Notice Ref: CCW/TN/S94/{record['ncrp_complaint_id']}/{now_utc.strftime('%Y%m%d')}")
+    doc.add_paragraph(f"Date (UTC): {now_utc.strftime('%d-%m-%Y %H:%M UTC')}")
+
+    doc.add_heading("1. Case & Technical Reference", level=2)
+    doc.add_paragraph(
+        f"Whereas an investigation is being conducted in connection with NCRP Cyber Crime Complaint "
+        f"({record['ncrp_complaint_id']}) concerning suspected cognizable cyber-fraud offences classified under "
+        f"'{record['final_category']}' (Verified Risk Level: {record['risk_level']} | "
+        f"Web Risk: {record['website_risk_pct']}% | Payment Risk: {record['payment_risk_pct']}%), "
+        f"the production of the electronic records and documents specified in Section 2 below is necessary "
+        f"and desirable for the purposes of the said investigation under Section 94 of the Bharatiya Nagarik "
+        f"Suraksha Sanhita (BNSS), 2023."
+    )
+    doc.add_paragraph(f"• Target Domain / Original URL: {record['domain']} ({record.get('original_url') or 'N/A'})")
+    doc.add_paragraph(f"• Final Redirected URL: {record.get('final_url') or 'N/A'}")
+    doc.add_paragraph(
+        f"• Hosting IP / Registrar / ASN: {record.get('hosting_ip') or 'Unknown'} / "
+        f"{record.get('registrar') or 'Unknown'} / {record.get('asn') or record.get('hosting_provider') or 'Unknown'}"
+    )
+    doc.add_paragraph(
+        f"• Payment Modes / Gateway: {', '.join(record.get('payment_modes') or ['Not Identified'])} "
+        f"({record.get('payment_gateway') or 'Not Identified'})"
+    )
+    if record.get("linked_upi_ids"):
+        doc.add_paragraph(f"• Linked UPI IDs / VPAs: {', '.join(record['linked_upi_ids'])}")
+    if record.get("linked_bank_accounts"):
+        doc.add_paragraph(f"• Linked Bank Account(s): {', '.join(record['linked_bank_accounts'])}")
+    if record.get("linked_phones"):
+        doc.add_paragraph(f"• Linked Mobile Number(s): {', '.join(record['linked_phones'])}")
+    if record.get("linked_emails"):
+        doc.add_paragraph(f"• Linked Email(s): {', '.join(record['linked_emails'])}")
+    doc.add_paragraph(f"• Evidence Vault Chain Hash: {record.get('record_hash') or 'N/A'}")
+
+    doc.add_heading("2. Schedule of Records Required to be Produced (Sec 94 BNSS, 2023)", level=2)
+    doc.add_paragraph(
+        "The Nodal Officer / Authorised Representative of the concerned Intermediary, Bank, Payment Aggregator, "
+        "Domain Registrar, or Telecom Service Provider is hereby directed to furnish certified copies of the "
+        "following records (with an accompanying Section 63(4)(c) BSA, 2023 certificate where applicable) within 48 hours:"
+    )
+    doc.add_paragraph(
+        "A. KYC & Subscriber Onboarding Records: Complete Account Opening Form (AOF), verified Aadhaar/PAN/OVD "
+        "documents, video-KYC / live selfie capture, registered mobile number, email ID, and merchant onboarding profile."
+    )
+    doc.add_paragraph(
+        "B. Complete Bank / Wallet / Payment Gateway Statements: Full transaction statement from account opening till date, "
+        "including UTR/RRN references, remitter & beneficiary VPA/account numbers, IFSC codes, and settlement bank details."
+    )
+    doc.add_paragraph(
+        "C. IP Access, Login & Device Telemetry Logs: Source IP addresses with port numbers and UTC timestamps for "
+        "account registration, logins, and disputed transactions, along with User-Agent, Device ID / IMEI, and session logs."
+    )
+    doc.add_paragraph(
+        "D. Telecom CDR, SDR, CAF & Cell-ID Tower Logs: Call Detail Records (CDR), Subscriber Detail Records (SDR), "
+        "Customer Application Form (CAF), IMEI history, and cell-site tower location logs for the linked mobile number(s)."
+    )
+    doc.add_paragraph(
+        "E. Domain Registration & DNS Audit Trail: Registrant billing details, payment instrument used for domain purchase, "
+        "nameserver modification logs, and control-panel access IP logs."
+    )
+
+    doc.add_heading("3. Statutory Compliance & Confidentiality", level=2)
+    doc.add_paragraph(
+        "Note: This notice is issued strictly for the production and preservation of investigative records under "
+        "Section 94 BNSS, 2023 (distinct from any debit freeze/lien direction under Section 106 BNSS, 2023). "
+        "Please treat this requisition as strictly confidential and do not notify or tip off the suspect account/domain holder. "
+        "Failure to comply without lawful excuse may attract proceedings under applicable provisions of the BNS/BNSS, 2023."
+    )
+    doc.add_paragraph(f"Investigating Officer Remarks: {record.get('officer_remarks') or 'Verified during NCRP cyber patrolling.'}")
+    doc.add_paragraph(
+        f"\nIssued By: {record.get('verified_by') or 'Investigating Officer'}\n"
+        "Cyber Crime Wing, Tamil Nadu Police\nOfficial Seal / Signature: ______________________"
+    )
+
+    out_path = f"templates/generated/Sec94_BNSS_Notice_{safe_domain}.docx"
     doc.save(out_path)
     return out_path

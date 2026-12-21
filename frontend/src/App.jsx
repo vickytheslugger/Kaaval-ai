@@ -59,6 +59,13 @@ export default function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [graph, setGraph] = useState(null);
+  const [fraudRing, setFraudRing] = useState(null);
+  const [graphView, setGraphView] = useState("fraud_ring");
+  const [syndicatesOnly, setSyndicatesOnly] = useState(false);
+  const [selectedCluster, setSelectedCluster] = useState(null);
+  const [monitorStatus, setMonitorStatus] = useState(null);
+  const [monitorHistory, setMonitorHistory] = useState([]);
+  const [driftOnly, setDriftOnly] = useState(false);
   const [rulesYaml, setRulesYaml] = useState("");
   const [banner, setBanner] = useState("");
   const [busy, setBusy] = useState(false);
@@ -148,14 +155,17 @@ export default function App() {
 
   async function loadCore() {
     try {
-      const [sRes, aRes] = await Promise.all([
+      const [sRes, aRes, mRes] = await Promise.all([
         fetch(`${API}/api/dashboard/stats`),
         fetch(`${API}/api/assessments`),
+        fetch(`${API}/api/monitor/status`),
       ]);
       const sData = await sRes.json();
       const aData = await aRes.json();
+      const mData = mRes.ok ? await mRes.json() : null;
       setStats(sData);
       setAssessments(aData);
+      if (mData) setMonitorStatus(mData);
       if (aData.length === 0) {
         setSelectedId(null);
         setDetail(null);
@@ -200,9 +210,26 @@ export default function App() {
     }
   }
 
-  async function loadGraph() {
-    const res = await fetch(`${API}/api/graph/transactions`);
-    setGraph(await res.json());
+  async function loadGraph(onlySyndicates = syndicatesOnly) {
+    const [txRes, ringRes] = await Promise.all([
+      fetch(`${API}/api/graph/transactions`),
+      fetch(`${API}/api/graph/fraud-ring?syndicates_only=${onlySyndicates}`),
+    ]);
+    setGraph(await txRes.json());
+    setFraudRing(await ringRes.json());
+  }
+
+  async function loadMonitor(onlyDrift = driftOnly) {
+    try {
+      const [stRes, hiRes] = await Promise.all([
+        fetch(`${API}/api/monitor/status`),
+        fetch(`${API}/api/monitor/history?drift_only=${onlyDrift}&limit=50`),
+      ]);
+      if (stRes.ok) setMonitorStatus(await stRes.json());
+      if (hiRes.ok) setMonitorHistory(await hiRes.json());
+    } catch (e) {
+      setBanner(`Monitoring load failed: ${e.message}`);
+    }
   }
 
   async function loadRules() {
@@ -220,8 +247,9 @@ export default function App() {
   }, [selectedId]);
 
   useEffect(() => {
-    if (tab === "graph") loadGraph();
+    if (tab === "graph") loadGraph(syndicatesOnly);
     if (tab === "rules") loadRules();
+    if (tab === "monitor") loadMonitor(driftOnly);
   }, [tab]);
 
   async function handleRunPipeline() {
@@ -237,9 +265,33 @@ export default function App() {
         setBanner(`Access Denied (${res.status}): ${data.detail}`);
         return;
       }
-      setBanner(`LangGraph pipeline complete: ${data.domains_evaluated} domains evaluated across 4 agents.`);
+      setBanner(`LangGraph pipeline complete: ${data.domains_evaluated} domains evaluated across 4 agents (Redis cache hits: ${data.cache_hits || 0}).`);
       await loadCore();
       if (selectedId) await loadDetail(selectedId);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunMonitor() {
+    setBusy(true);
+    setBanner("Running live Zone B drift check on active/flagged domains...");
+    try {
+      const res = await fetch(`${API}/api/monitor/run`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner(`Monitor Blocked (${res.status}): ${data.detail}`);
+        return;
+      }
+      setBanner(
+        data.status === "skipped"
+          ? data.reason
+          : `Monitoring complete: ${data.monitored_domains} domain(s) checked, ${data.drift_alerts} drift alert(s) detected.`
+      );
+      await loadMonitor(driftOnly);
     } finally {
       setBusy(false);
     }
@@ -398,6 +450,147 @@ export default function App() {
     }
   }
 
+  const NODE_COLORS = {
+    complaint: "#38bdf8",
+    domain: "#f97316",
+    hosting_ip: "#a855f7",
+    registrar_asn: "#14b8a6",
+    upi_id: "#ec4899",
+    phone: "#22c55e",
+    bank_acc: "#eab308",
+  };
+
+  const renderFraudRingSvg = () => {
+    if (!fraudRing || !fraudRing.nodes?.length) {
+      return <p style={{ padding: 16, color: "#94a3b8" }}>No ingested complaints or indicators yet.</p>;
+    }
+
+    const clustersMap = new Map();
+    fraudRing.nodes.forEach((n) => {
+      const key = n.cluster_id || "CASE-00";
+      if (!clustersMap.has(key)) clustersMap.set(key, []);
+      clustersMap.get(key).push(n);
+    });
+
+    const orderedClusters = Array.from(clustersMap.entries()).sort((a, b) => {
+      const aSyn = a[1].some((x) => x.is_syndicate) ? 1 : 0;
+      const bSyn = b[1].some((x) => x.is_syndicate) ? 1 : 0;
+      if (aSyn !== bSyn) return bSyn - aSyn;
+      return b[1].length - a[1].length;
+    });
+
+    const pos = {};
+    const clusterBoxes = [];
+    let yCursor = 24;
+
+    orderedClusters.forEach(([cid, cnodes]) => {
+      const compNodes = cnodes.filter((n) => n.node_type === "complaint");
+      const domNodes = cnodes.filter((n) => n.node_type === "domain");
+      const infraNodes = cnodes.filter((n) => ["hosting_ip", "registrar_asn"].includes(n.node_type));
+      const payNodes = cnodes.filter((n) => ["upi_id", "phone", "bank_acc"].includes(n.node_type));
+
+      const maxRows = Math.max(compNodes.length, domNodes.length, infraNodes.length, payNodes.length, 1);
+      const boxHeight = Math.max(88, maxRows * 58 + 38);
+      const isSyn = cnodes.some((n) => n.is_syndicate);
+
+      clusterBoxes.push({
+        cid,
+        isSyn,
+        y: yCursor,
+        height: boxHeight,
+        complaintCount: compNodes.length,
+      });
+
+      const placeCol = (arr, x) => {
+        arr.forEach((n, idx) => {
+          pos[n.id] = { x, y: yCursor + 46 + idx * 54 };
+        });
+      };
+      placeCol(compNodes, 130);
+      placeCol(domNodes, 410);
+      placeCol(infraNodes, 700);
+      placeCol(payNodes, 960);
+
+      yCursor += boxHeight + 18;
+    });
+
+    const svgHeight = Math.max(360, yCursor + 12);
+
+    return (
+      <div className="graph-wrap">
+        <svg width="1100" height={svgHeight} viewBox={`0 0 1100 ${svgHeight}`}>
+          {clusterBoxes.map((b) => {
+            const highlighted = selectedCluster === b.cid;
+            if (!b.isSyn && !highlighted) return null;
+            return (
+              <g key={b.cid}>
+                <rect
+                  x="16"
+                  y={b.y}
+                  width="1068"
+                  height={b.height}
+                  rx="12"
+                  fill={highlighted ? "rgba(239,68,68,0.09)" : "rgba(239,68,68,0.04)"}
+                  stroke={highlighted ? "#f87171" : "#ef4444"}
+                  strokeWidth={highlighted ? 2 : 1.2}
+                  strokeDasharray="6 4"
+                />
+                <text x="28" y={b.y + 18} fill="#fca5a5" fontSize="11" fontWeight="700">
+                  {b.cid} • SYNDICATE CLUSTER ({b.complaintCount} Linked Complaints)
+                </text>
+              </g>
+            );
+          })}
+
+          {fraudRing.edges.map((e, idx) => {
+            const s = pos[e.source];
+            const t = pos[e.target];
+            if (!s || !t) return null;
+            return (
+              <line
+                key={idx}
+                x1={s.x}
+                y1={s.y}
+                x2={t.x}
+                y2={t.y}
+                stroke={e.is_syndicate ? "#ef444488" : "#47556988"}
+                strokeWidth={e.is_syndicate ? 2 : 1.3}
+              />
+            );
+          })}
+
+          {fraudRing.nodes.map((n) => {
+            const p = pos[n.id];
+            if (!p) return null;
+            const color = NODE_COLORS[n.node_type] || "#94a3b8";
+            const stroke = n.is_shared_pivot ? "#ef4444" : color;
+            const lbl = String(n.label || n.id);
+            return (
+              <g key={n.id} transform={`translate(${p.x - 102}, ${p.y - 20})`}>
+                <title>{`${n.node_type}: ${lbl}${n.is_shared_pivot ? " (SHARED PIVOT)" : ""}`}</title>
+                <rect
+                  width="204"
+                  height="40"
+                  rx="8"
+                  fill={n.is_shared_pivot ? "#2a0e14" : "#0f172a"}
+                  stroke={stroke}
+                  strokeWidth={n.is_shared_pivot ? 2.4 : 1.4}
+                />
+                <text x="102" y="16" fill="#f8fafc" fontSize="11" fontWeight="700" textAnchor="middle">
+                  {lbl.length > 26 ? lbl.slice(0, 24) + ".." : lbl}
+                </text>
+                <text x="102" y="31" fill={color} fontSize="9.5" textAnchor="middle">
+                  {n.node_type.toUpperCase()}
+                  {n.is_shared_pivot ? ` • PIVOT (${n.degree})` : ""}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    );
+  };
+
   // Layout coordinates for SVG Mule Transaction Graph
   const renderGraphSvg = () => {
     if (!graph || !graph.nodes?.length) return <p style={{ padding: 16 }}>No transactions loaded yet.</p>;
@@ -466,6 +659,23 @@ export default function App() {
         <div className="zone-pills">
           <span className="pill">Zone A: Offline Core</span>
           <span className="pill blue">Zone B: Sandboxed Playwright</span>
+          <button
+            type="button"
+            className={`pill ${
+              !monitorStatus?.redis?.connected
+                ? "red"
+                : monitorStatus?.active_drift_domains > 0
+                  ? "amber"
+                  : ""
+            }`}
+            style={{ cursor: "pointer" }}
+            onClick={() => setTab("monitor")}
+            title="View Redis cache & periodic domain monitoring status"
+          >
+            {monitorStatus?.redis?.connected
+              ? `Redis: OK (${monitorStatus.redis.cached_zone_b_keys} cached) • Monitor: ${monitorStatus.active_drift_domains || 0} alert(s)`
+              : "Redis: Offline • Monitor"}
+          </button>
           <button
             className="btn"
             disabled={busy || !canIngestScan}
@@ -547,13 +757,16 @@ export default function App() {
           1. Officer Review & Legal Pack
         </button>
         <button className={`tab ${tab === "graph" ? "active" : ""}`} onClick={() => setTab("graph")}>
-          2. Mule Transaction Graph (NetworkX)
+          2. Fraud-Ring & Mule Graph (NetworkX)
         </button>
         <button className={`tab ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
           3. Zero-Code Policy Editor (rules.yaml)
         </button>
         <button className={`tab ${tab === "ingest" ? "active" : ""}`} onClick={() => setTab("ingest")}>
           4. Ingest NCRP & UPI Files
+        </button>
+        <button className={`tab ${tab === "monitor" ? "active" : ""}`} onClick={() => setTab("monitor")}>
+          5. Domain Monitoring & Drift
         </button>
       </nav>
 
@@ -797,7 +1010,7 @@ export default function App() {
                     onClick={handleGenerateLegal}
                     title={!canVerifyDrafts ? "Requires Investigating Officer or Nodal Officer role" : "Unlocked only after Officer confirms this assessment"}
                   >
-                    Generate BNSS & Sec 63 BSA Drafts
+                    Generate Sec 94/106 BNSS & Sec 63 BSA Drafts
                   </button>
                 </div>
 
@@ -843,9 +1056,14 @@ export default function App() {
                         Download Sec 63(4)(c) BSA Part A & B (.docx)
                       </a>
                     )}
+                    {legalDocs.section_94_bnss_notice && (
+                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_94_bnss_notice.split("/").pop()}`}>
+                        Download Sec 94 BNSS Notice (Records/KYC/CDR) (.docx)
+                      </a>
+                    )}
                     {legalDocs.optional_bnss_freeze_draft && (
                       <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.optional_bnss_freeze_draft.split("/").pop()}`}>
-                        Download BNSS Freeze Draft (.docx)
+                        Download Sec 106 BNSS Freeze Draft (.docx)
                       </a>
                     )}
                   </div>
@@ -858,30 +1076,133 @@ export default function App() {
 
       {tab === "graph" && (
         <div className="card">
-          <div className="row" style={{ marginBottom: 10 }}>
+          <div className="row" style={{ marginBottom: 10, flexWrap: "wrap" }}>
             <div>
-              <h2>Mule-Account & Repeated Beneficiary Transaction Graph (NetworkX)</h2>
+              <h2>Unified Fraud-Ring & Infrastructure Correlation (NetworkX)</h2>
               <span style={{ fontSize: 12, color: "#fde047" }}>
-                {graph?.summary?.disclaimer || "Pattern triggers officer investigation only; does not label any account holder as a criminal."}
+                {(graphView === "fraud_ring" ? fraudRing?.summary?.disclaimer : graph?.summary?.disclaimer) ||
+                  "Pattern triggers officer investigation only; does not label any individual or account holder as a criminal."}
               </span>
             </div>
-            <button className="btn secondary" onClick={loadGraph}>Refresh Graph</button>
+            <div className="subtabs">
+              <button
+                type="button"
+                className={`btn ${graphView === "fraud_ring" ? "" : "secondary"}`}
+                onClick={() => setGraphView("fraud_ring")}
+              >
+                Unified Fraud-Ring (Auto-Correlated)
+              </button>
+              <button
+                type="button"
+                className={`btn ${graphView === "transactions" ? "" : "secondary"}`}
+                onClick={() => setGraphView("transactions")}
+              >
+                UPI / Bank Transaction Flow
+              </button>
+              <button type="button" className="btn secondary" onClick={() => loadGraph(syndicatesOnly)}>
+                Refresh
+              </button>
+            </div>
           </div>
-          {renderGraphSvg()}
-          <h3>Investigative Alerts ({graph?.investigative_alerts?.length || 0})</h3>
-          <div className="intel-grid">
-            {(graph?.investigative_alerts || []).map((al) => (
-              <div key={al.account} className="intel-cell" style={{ borderColor: "#ef4444" }}>
-                <div className="v" style={{ color: "#fca5a5" }}>{al.account}</div>
-                <div className="k" style={{ marginTop: 4 }}>
-                  In: Rs {al.total_in_inr.toLocaleString("en-IN")} ({al.in_degree} senders) • Out: Rs {al.total_out_inr.toLocaleString("en-IN")}
+
+          {graphView === "fraud_ring" ? (
+            <>
+              <div className="row" style={{ marginBottom: 8, flexWrap: "wrap" }}>
+                <div className="legend-row">
+                  {Object.entries(NODE_COLORS).map(([k, col]) => (
+                    <span key={k} className="legend-item">
+                      <span className="legend-dot" style={{ background: col }} />
+                      {k.toUpperCase()}
+                    </span>
+                  ))}
+                  <span className="legend-item">
+                    <span className="legend-dot" style={{ background: "#ef4444", border: "1px solid #fca5a5" }} />
+                    SHARED PIVOT
+                  </span>
                 </div>
-                <ul style={{ marginLeft: 16, marginTop: 6, fontSize: 11, color: "#cbd5e1" }}>
-                  {al.triggers.map((t, i) => <li key={i}>{t}</li>)}
-                </ul>
+                <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={syndicatesOnly}
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setSyndicatesOnly(val);
+                      loadGraph(val);
+                    }}
+                  />
+                  Syndicate Clusters Only (2+ Complaints)
+                </label>
               </div>
-            ))}
-          </div>
+
+              {fraudRing?.summary && (
+                <div className="intel-grid" style={{ marginBottom: 10 }}>
+                  <div className="intel-cell"><div className="k">Complaints Mapped</div><div className="v">{fraudRing.summary.total_complaints}</div></div>
+                  <div className="intel-cell"><div className="k">Syndicate Clusters</div><div className="v" style={{ color: "#f87171" }}>{fraudRing.summary.syndicate_cluster_count}</div></div>
+                  <div className="intel-cell"><div className="k">Complaints in Syndicates</div><div className="v">{fraudRing.summary.complaints_in_syndicates}</div></div>
+                  <div className="intel-cell"><div className="k">Shared Pivots</div><div className="v" style={{ color: "#fbbf24" }}>{fraudRing.summary.shared_pivots_count}</div></div>
+                </div>
+              )}
+
+              {renderFraudRingSvg()}
+
+              <h3>Syndicate Clusters ({fraudRing?.syndicate_clusters?.length || 0})</h3>
+              {!fraudRing?.syndicate_clusters?.length ? (
+                <p style={{ fontSize: 12, color: "#94a3b8", marginTop: 6 }}>
+                  No multi-complaint Syndicate Clusters detected yet. When 2+ complaints share a Hosting IP, Registrar+ASN, UPI ID, Phone, Bank Account, or Domain, clusters appear here automatically.
+                </p>
+              ) : (
+                <div className="cluster-grid">
+                  {fraudRing.syndicate_clusters.map((cl) => (
+                    <div
+                      key={cl.cluster_id}
+                      className={`cluster-card ${selectedCluster === cl.cluster_id ? "selected" : ""}`}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => setSelectedCluster(selectedCluster === cl.cluster_id ? null : cl.cluster_id)}
+                    >
+                      <div className="row">
+                        <strong style={{ color: "#fca5a5" }}>{cl.label} ({cl.cluster_id})</strong>
+                        <span className={`badge ${cl.severity}`}>{cl.severity} • {cl.complaint_count} Complaints</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 6 }}>{cl.explanation}</div>
+                      <div className="trace-meta" style={{ marginTop: 8 }}>
+                        {cl.complaint_ids.map((cid) => (
+                          <span key={cid} className="trace-chip" style={{ borderColor: "#38bdf866" }}>Case: {cid}</span>
+                        ))}
+                        {cl.domains.map((dom) => (
+                          <span key={dom} className="trace-chip" style={{ borderColor: "#f9731666" }}>{dom}</span>
+                        ))}
+                      </div>
+                      <div className="trace-meta" style={{ marginTop: 6 }}>
+                        {cl.shared_pivots.map((p) => (
+                          <span key={p.node_id} className="trace-chip" style={{ borderColor: "#ef444488", color: "#fecaca" }}>
+                            {p.pivot_type}: {p.value} ({p.linked_complaints.length} cases)
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {renderGraphSvg()}
+              <h3>Investigative Alerts ({graph?.investigative_alerts?.length || 0})</h3>
+              <div className="intel-grid">
+                {(graph?.investigative_alerts || []).map((al) => (
+                  <div key={al.account} className="intel-cell" style={{ borderColor: "#ef4444" }}>
+                    <div className="v" style={{ color: "#fca5a5" }}>{al.account}</div>
+                    <div className="k" style={{ marginTop: 4 }}>
+                      In: Rs {al.total_in_inr.toLocaleString("en-IN")} ({al.in_degree} senders) • Out: Rs {al.total_out_inr.toLocaleString("en-IN")}
+                    </div>
+                    <ul style={{ marginLeft: 16, marginTop: 6, fontSize: 11, color: "#cbd5e1" }}>
+                      {al.triggers.map((t, i) => <li key={i}>{t}</li>)}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1004,6 +1325,115 @@ export default function App() {
               Ingest Transaction Log
             </button>
           </div>
+        </div>
+      )}
+
+      {tab === "monitor" && (
+        <div className="card">
+          <div className="row" style={{ marginBottom: 12, flexWrap: "wrap" }}>
+            <div>
+              <h2>kaaval_redis Cache & Periodic Domain Drift Monitoring (Req p)</h2>
+              <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                Caches Zone B WHOIS/capture results in Redis and re-checks active/flagged domains for takedown, revival, HTTP status changes, and content/title drift.
+              </span>
+            </div>
+            <div className="subtabs">
+              <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={driftOnly}
+                  onChange={(e) => {
+                    const val = e.target.checked;
+                    setDriftOnly(val);
+                    loadMonitor(val);
+                  }}
+                />
+                Drift Alerts Only
+              </label>
+              <button type="button" className="btn secondary" onClick={() => loadMonitor(driftOnly)}>
+                Refresh
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || !canIngestScan}
+                title={!canIngestScan ? "Sign in as Analyst / IO / Nodal Officer to run monitor" : "Run live drift check now"}
+                onClick={handleRunMonitor}
+              >
+                {busy ? "Checking..." : "Run Monitor Now"}
+              </button>
+            </div>
+          </div>
+
+          <div className="intel-grid" style={{ marginBottom: 14 }}>
+            <div className="intel-cell">
+              <div className="k">Redis Cache Status</div>
+              <div className="v" style={{ color: monitorStatus?.redis?.connected ? "#4ade80" : "#f87171" }}>
+                {monitorStatus?.redis?.connected ? "Connected" : "Offline"} ({monitorStatus?.redis?.host}:{monitorStatus?.redis?.port})
+              </div>
+            </div>
+            <div className="intel-cell">
+              <div className="k">Zone B Cached Keys / TTL</div>
+              <div className="v">
+                {monitorStatus?.redis?.cached_zone_b_keys ?? 0} keys (DB size {monitorStatus?.redis?.dbsize ?? 0}) • TTL {monitorStatus?.redis?.ttl_seconds ?? 21600}s
+              </div>
+            </div>
+            <div className="intel-cell">
+              <div className="k">Background Scheduler</div>
+              <div className="v">
+                {monitorStatus?.monitor_enabled ? `Active (every ${monitorStatus?.interval_seconds}s)` : "Disabled"}
+              </div>
+            </div>
+            <div className="intel-cell">
+              <div className="k">Snapshots / Drift Alerts</div>
+              <div className="v">
+                {monitorStatus?.total_snapshots ?? 0} snapshots •{" "}
+                <span style={{ color: (monitorStatus?.total_drift_alerts || 0) > 0 ? "#fbbf24" : "#4ade80" }}>
+                  {monitorStatus?.total_drift_alerts ?? 0} drift alerts
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <h3>Domain Monitoring Snapshot History ({monitorHistory.length})</h3>
+          {!monitorHistory.length ? (
+            <p style={{ fontSize: 12, color: "#94a3b8", marginTop: 8 }}>
+              No monitoring snapshots recorded yet. Click "Run Monitor Now" to check active domains.
+            </p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table className="monitor-table">
+                <thead>
+                  <tr>
+                    <th>Domain</th>
+                    <th>Alert</th>
+                    <th>Online (Base -&gt; Live)</th>
+                    <th>HTTP (Base -&gt; Live)</th>
+                    <th>Title / Content Drift</th>
+                    <th>Trigger</th>
+                    <th>Checked At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {monitorHistory.map((row) => (
+                    <tr key={row.id}>
+                      <td><strong>{row.domain}</strong></td>
+                      <td><span className={`badge ${row.alert_type}`}>{row.alert_type}</span></td>
+                      <td>{String(row.baseline_site_online)} -&gt; {String(row.live_site_online)}</td>
+                      <td>{row.baseline_http_status ?? "N/A"} -&gt; {row.live_http_status ?? "Offline"}</td>
+                      <td>
+                        {row.drift_summary?.html_hash_changed ? "HTML changed" : "HTML stable"}
+                        {row.drift_summary?.changes?.includes("title_drift") ? " • Title changed" : ""}
+                        {row.capture_failure_reason ? ` • ${row.capture_failure_reason}` : ""}
+                      </td>
+                      <td>{row.trigger_source}</td>
+                      <td>{row.checked_at ? new Date(row.checked_at).toLocaleString() : ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </div>

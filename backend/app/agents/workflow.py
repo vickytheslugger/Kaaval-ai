@@ -40,6 +40,7 @@ class InvestigationState(TypedDict, total=False):
     correlation_status: str
     blacklist_status: str
     use_llm: bool
+    force_rescan: bool
     # Outputs populated across the 4 LangGraph nodes
     triage: Dict[str, Any]
     zone_b: Dict[str, Any]
@@ -156,8 +157,9 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
     domain = state["domain"]
     original_url = state["original_url"]
     indicator_id = state["indicator_id"]
+    force_rescan = bool(state.get("force_rescan", False))
 
-    desktop_zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=False)
+    desktop_zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=False, force_rescan=force_rescan)
     retry_trigger = _needs_mobile_retry(desktop_zb)
     chosen_zb = desktop_zb
     mobile_retry_used = False
@@ -165,7 +167,7 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
 
     if retry_trigger:
         mobile_retry_used = True
-        mobile_zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=True)
+        mobile_zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=True, force_rescan=force_rescan)
         d_len = len((desktop_zb.get("visible_text") or "").strip())
         m_len = len((mobile_zb.get("visible_text") or "").strip())
         mobile_better = (
@@ -192,8 +194,9 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
         decision = "Blocked by Zone B SSRF protection (HTTP 403)."
         status = "blocked"
     else:
+        cache_tag = " [Redis Cache HIT]" if persisted_zb.get("cache_hit") else " [Live Zone B]"
         decision = (
-            f"Captured live desktop evidence (HTTP {persisted_zb.get('http_status')}, "
+            f"Captured desktop evidence{cache_tag} (HTTP {persisted_zb.get('http_status')}, "
             f"site_online={persisted_zb.get('site_online')}, "
             f"QR payloads={len(persisted_zb.get('decoded_qr_payloads') or [])})."
         )
@@ -211,6 +214,8 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
             "capture_failure_reason": persisted_zb.get("capture_failure_reason"),
             "mobile_retry_used": mobile_retry_used,
             "mobile_emulation_selected": persisted_zb.get("mobile_emulation", False),
+            "cache_hit": persisted_zb.get("cache_hit", False),
+            "cache_ttl_remaining": persisted_zb.get("cache_ttl_remaining", 0),
             "evidence_id": persisted_zb.get("evidence_id"),
             "record_hash": persisted_zb.get("record_hash"),
         },
@@ -299,7 +304,8 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
             "pending_human_approval": True,
             "drafts_ready": [
                 "Sec 63(4)(c) BSA Certificate",
-                "BNSS Sec 106/107 Freeze Draft",
+                "Sec 94 BNSS Notice (Records/KYC/CDR)",
+                "Sec 106 BNSS Freeze Draft",
                 "Sec 79(3)(b) Notice (awaiting Nodal Officer approval)",
             ],
         },
@@ -313,6 +319,8 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
 
     assessment["agent_trace"] = trace
     assessment["ncrp_complaint_id"] = state.get("ncrp_complaint_id")
+    assessment["cache_hit"] = bool((state.get("zone_b") or {}).get("cache_hit", False))
+    assessment["cache_ttl_remaining"] = int((state.get("zone_b") or {}).get("cache_ttl_remaining", 0))
     return {"assessment": assessment, "agent_trace": trace}
 
 
@@ -345,6 +353,7 @@ def run_agentic_investigation(
     correlation_status: str,
     blacklist_status: str,
     use_llm: bool = True,
+    force_rescan: bool = False,
 ) -> Dict[str, Any]:
     """Execute the 4-node LangGraph investigation workflow and return the persisted assessment with agent_trace."""
     final_state = investigation_graph.invoke({
@@ -358,6 +367,7 @@ def run_agentic_investigation(
         "correlation_status": correlation_status,
         "blacklist_status": blacklist_status,
         "use_llm": use_llm,
+        "force_rescan": force_rescan,
         "agent_trace": [],
     })
     return final_state["assessment"]

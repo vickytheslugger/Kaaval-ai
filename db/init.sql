@@ -132,3 +132,28 @@ CREATE TABLE audit_log (
     details JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- 9. Periodic Domain Monitoring Snapshots & Drift Alerts (Req p)
+CREATE TABLE domain_monitor_snapshots (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    indicator_id UUID REFERENCES indicators(id) ON DELETE SET NULL,
+    domain VARCHAR(255) NOT NULL,
+    baseline_evidence_id UUID REFERENCES evidence_vault(id) ON DELETE SET NULL,
+    checked_url TEXT NOT NULL,
+    baseline_site_online BOOLEAN,
+    live_site_online BOOLEAN,
+    baseline_http_status INTEGER,
+    live_http_status INTEGER,
+    baseline_html_sha256 CHAR(64),
+    live_html_sha256 CHAR(64),
+    baseline_page_title TEXT,
+    live_page_title TEXT,
+    capture_failure_reason VARCHAR(64),
+    drift_detected BOOLEAN DEFAULT FALSE,
+    alert_type VARCHAR(32) NOT NULL DEFAULT 'STABLE',
+    drift_summary JSONB DEFAULT '{}'::jsonb,
+    trigger_source VARCHAR(32) NOT NULL DEFAULT 'manual',
+    checked_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_monitor_domain_time ON domain_monitor_snapshots(domain, checked_at DESC);
+CREATE INDEX idx_monitor_drift ON domain_monitor_snapshots(drift_detected, checked_at DESC);

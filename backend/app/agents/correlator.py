@@ -1,4 +1,4 @@
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from rapidfuzz import fuzz
 
 PROTECTED_BRANDS = [
@@ -42,6 +42,43 @@ def check_typosquat(domain: str) -> Dict[str, Any]:
         "similarity": round(best_score, 1),
     }
 
+
+def find_related_complaints(
+    conn,
+    indicator_type: str,
+    normalized_value: str,
+    exclude_complaint_id: Optional[str] = None,
+) -> List[str]:
+    """Return distinct NCRP complaint IDs sharing this normalized indicator."""
+    with conn.cursor() as cur:
+        if exclude_complaint_id:
+            cur.execute(
+                """
+                SELECT DISTINCT c.ncrp_complaint_id
+                FROM indicators i
+                JOIN complaints c ON c.id = i.complaint_id
+                WHERE i.indicator_type = %s
+                  AND LOWER(i.normalized_value) = LOWER(%s)
+                  AND c.ncrp_complaint_id != %s
+                ORDER BY c.ncrp_complaint_id
+                """,
+                (indicator_type, normalized_value, exclude_complaint_id),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT DISTINCT c.ncrp_complaint_id
+                FROM indicators i
+                JOIN complaints c ON c.id = i.complaint_id
+                WHERE i.indicator_type = %s
+                  AND LOWER(i.normalized_value) = LOWER(%s)
+                ORDER BY c.ncrp_complaint_id
+                """,
+                (indicator_type, normalized_value),
+            )
+        return [r["ncrp_complaint_id"] for r in cur.fetchall()]
+
+
 def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dict[str, Any]:
     with conn.cursor() as cur:
         # 1. Check Blacklist / Whitelist table (Req f)
@@ -67,6 +104,8 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
             (indicator_type, normalized_value),
         )
         prev_hits = cur.fetchone()["hit_count"]
+
+    related_complaints = find_related_complaints(conn, indicator_type, normalized_value)
 
     correlation_status = "New"
     blacklist_status = "Not Found"
@@ -96,5 +135,6 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
         "blacklist_status": blacklist_status,
         "blacklist_meta": blacklist_meta,
         "prior_hits": prev_hits,
+        "related_complaints": related_complaints,
         "lookalike": lookalike_info,
     }

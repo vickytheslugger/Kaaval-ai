@@ -127,6 +127,7 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo:
         "dns_ns": [],
         "dns_mx": [],
         "ip": None,
+        "asn": None,
         "hosting_provider": "Unknown",
         "cdn_proxy": "None",
         "ssl_issuer": None,
@@ -136,6 +137,7 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo:
         intel["registrar"] = "Demo Mock Registrar (Offline Mode)"
         intel["domain_age_days"] = 7
         intel["hosting_provider"] = "Isolated Demo Target"
+        intel["asn"] = "AS_DEMO"
         intel["ip"] = "185.220.101.45"
         if "cloudflare" in response_headers.get("server", "").lower():
             intel["cdn_proxy"] = "Cloudflare"
@@ -150,6 +152,26 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo:
             pass
     if intel["dns_a"]:
         intel["ip"] = intel["dns_a"][0]
+        try:
+            ip_obj = ipaddress.ip_address(intel["ip"])
+            if ip_obj.version == 4 and ip_obj.is_global:
+                rev = ".".join(reversed(intel["ip"].split(".")))
+                cymru_q = f"{rev}.origin.asn.cymru.com"
+                txt_ans = dns.resolver.resolve(cymru_q, "TXT", lifetime=3.0)
+                first_txt = str(next(iter(txt_ans))).strip('"')
+                parts = [p.strip() for p in first_txt.split("|")]
+                if parts and parts[0]:
+                    asn_num = parts[0].split()[0]
+                    intel["asn"] = f"AS{asn_num}" if not asn_num.upper().startswith("AS") else asn_num.upper()
+                    try:
+                        as_txt = dns.resolver.resolve(f"AS{asn_num}.asn.cymru.com", "TXT", lifetime=3.0)
+                        as_parts = [p.strip() for p in str(next(iter(as_txt))).strip('"').split("|")]
+                        if len(as_parts) >= 5 and as_parts[4]:
+                            intel["hosting_provider"] = as_parts[4]
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     # 2. CDN / Proxy Fingerprinting
     srv = response_headers.get("server", "").lower()
