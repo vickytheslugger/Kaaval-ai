@@ -11,11 +11,15 @@ PROTECTED_BRANDS = [
     "tangedco.org",
     "hdfcbank.com",
     "icicibank.com",
+    "rbi.org.in",
+    "npci.org.in",
+    "irctc.co.in",
+    "tnpolice.gov.in",
 ]
 
 def check_typosquat(domain: str) -> Dict[str, Any]:
-    d = domain.lower().strip()
-    if d in PROTECTED_BRANDS:
+    d = domain.lower().strip().removeprefix("www.")
+    if any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS):
         return {"is_lookalike": False, "matched_brand": None, "similarity": 100.0}
 
     base_name = d.split(".")[0]
@@ -31,7 +35,7 @@ def check_typosquat(domain: str) -> Dict[str, Any]:
             best_score = score
             best_brand = brand
 
-    is_lookalike = best_score >= 75.0 and d not in PROTECTED_BRANDS
+    is_lookalike = best_score >= 75.0 and not any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS)
     return {
         "is_lookalike": is_lookalike,
         "matched_brand": best_brand if is_lookalike else None,

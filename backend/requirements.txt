@@ -15,3 +15,5 @@ langgraph>=0.2.0
 langchain-ollama
 python-docx
 httpx
+python-multipart
+pymupdf

@@ -56,6 +56,8 @@ async def ingest_ncrp_file(
 
     conn = get_db_conn()
     ingested_complaints = 0
+    new_indicators_inserted = 0
+    duplicates_skipped = 0
     extracted_summary = []
 
     try:
@@ -66,6 +68,8 @@ async def ingest_ncrp_file(
                 if val is not None and str(val).strip() not in ("", "nan", "None", "NaT"):
                     return str(val).strip()
             return ""
+
+        seen_batch_keys = set()
 
         for _, row in df.iterrows():
             rdict = row.to_dict()
@@ -80,7 +84,11 @@ async def ingest_ncrp_file(
                     """
                     INSERT INTO complaints (ncrp_complaint_id, raw_narrative, suspect_details, source_file)
                     VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (ncrp_complaint_id) DO UPDATE SET raw_narrative = EXCLUDED.raw_narrative
+                    ON CONFLICT (ncrp_complaint_id)
+                    DO UPDATE SET
+                        raw_narrative = EXCLUDED.raw_narrative,
+                        suspect_details = EXCLUDED.suspect_details,
+                        source_file = EXCLUDED.source_file
                     RETURNING id
                     """,
                     (ncrp_id, narrative, suspect, filename),
@@ -88,28 +96,63 @@ async def ingest_ncrp_file(
                 complaint_uuid = cur.fetchone()["id"]
             ingested_complaints += 1
 
-            # Run Agent 1A (Extraction) + Agent 1B (Correlation)
+            # Run Agent 1A (Extraction) + Agent 1B (Correlation) with strict deduplication
             items = extract_indicators(narrative, suspect, use_llm=use_llm)
             row_indicators = []
+            row_new_count = 0
 
             for item in items:
-                corr = correlate_indicator(conn, item["indicator_type"], item["normalized_value"])
+                dedup_key = (str(complaint_uuid), item["indicator_type"], item["normalized_value"])
+                if dedup_key in seen_batch_keys:
+                    duplicates_skipped += 1
+                    continue
+                seen_batch_keys.add(dedup_key)
+
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
-                        VALUES (%s, %s, %s, %s, %s)
-                        RETURNING id
+                        SELECT id, correlation_status
+                        FROM indicators
+                        WHERE complaint_id = %s
+                          AND indicator_type = %s
+                          AND normalized_value = %s
+                        LIMIT 1
                         """,
-                        (
-                            complaint_uuid,
-                            item["indicator_type"],
-                            item["raw_value"],
-                            item["normalized_value"],
-                            corr["correlation_status"],
-                        ),
+                        (complaint_uuid, item["indicator_type"], item["normalized_value"]),
                     )
-                    ind_id = cur.fetchone()["id"]
+                    existing = cur.fetchone()
+
+                if existing:
+                    ind_id = existing["id"]
+                    duplicates_skipped += 1
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE indicators SET last_seen = NOW() WHERE id = %s", (ind_id,))
+                    corr = {
+                        "correlation_status": existing["correlation_status"],
+                        "blacklist_status": "Checked",
+                        "lookalike": False,
+                    }
+                else:
+                    corr = correlate_indicator(conn, item["indicator_type"], item["normalized_value"])
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
+                            VALUES (%s, %s, %s, %s, %s)
+                            RETURNING id
+                            """,
+                            (
+                                complaint_uuid,
+                                item["indicator_type"],
+                                item["raw_value"],
+                                item["normalized_value"],
+                                corr["correlation_status"],
+                            ),
+                        )
+                        ind_id = cur.fetchone()["id"]
+                    new_indicators_inserted += 1
+                    row_new_count += 1
+
                 row_indicators.append({
                     "id": str(ind_id),
                     "type": item["indicator_type"],
@@ -130,7 +173,11 @@ async def ingest_ncrp_file(
                         "INGEST_AND_CORRELATE",
                         "complaint",
                         complaint_uuid,
-                        json.dumps({"ncrp_id": ncrp_id, "indicator_count": len(row_indicators)}),
+                        json.dumps({
+                            "ncrp_id": ncrp_id,
+                            "indicator_count": len(row_indicators),
+                            "new_indicators_inserted": row_new_count,
+                        }),
                     ),
                 )
 
@@ -147,6 +194,8 @@ async def ingest_ncrp_file(
     return {
         "file": filename,
         "complaints_processed": ingested_complaints,
+        "new_indicators_inserted": new_indicators_inserted,
+        "duplicates_skipped": duplicates_skipped,
         "use_llm": use_llm,
         "results": extracted_summary,
     }
@@ -846,14 +895,19 @@ def download_consolidated_xlsx():
 def verify_evidence_chain():
     """Cryptographically verifies append-only hash-chain & on-disk SHA-256 integrity (Req n)."""
     import hashlib
+    from backend.app.agents.zone_b_client import compute_evidence_record_hash
+
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT id, original_url, screenshot_path, screenshot_sha256,
+                SELECT id, indicator_id, original_url, final_url, http_status,
+                       redirect_chain, capture_failure_reason, page_title,
+                       visible_text, detected_elements, domain_intel,
+                       screenshot_path, screenshot_sha256, html_path, html_sha256,
                        prev_record_hash, record_hash, captured_at
                 FROM evidence_vault
-                ORDER BY captured_at ASC
+                ORDER BY captured_at ASC, id ASC
             """)
             rows = cur.fetchall()
 
@@ -862,20 +916,59 @@ def verify_evidence_chain():
         tampered_records = []
 
         for idx, r in enumerate(rows):
+            rec_id = str(r["id"])
             if idx > 0 and r["prev_record_hash"] != rows[idx - 1]["record_hash"]:
-                # Allow chain reset only after TRUNCATE; flag unexpected breaks
-                pass
-            sp = r["screenshot_path"]
-            if sp and os.path.exists(sp) and r["screenshot_sha256"]:
-                h = hashlib.sha256()
-                with open(sp, "rb") as f:
-                    for chunk in iter(lambda: f.read(65536), b""):
-                        h.update(chunk)
-                if h.hexdigest() != r["screenshot_sha256"]:
-                    chain_valid = False
-                    tampered_records.append({"id": str(r["id"]), "file": sp, "reason": "Disk SHA-256 mismatch"})
-                else:
-                    disk_files_verified += 1
+                chain_valid = False
+                tampered_records.append({
+                    "id": rec_id,
+                    "reason": "Broken prev_record_hash linkage",
+                })
+
+            expected_hash = compute_evidence_record_hash(
+                prev_record_hash=r["prev_record_hash"],
+                indicator_id=str(r["indicator_id"]) if r["indicator_id"] else None,
+                original_url=r["original_url"],
+                final_url=r["final_url"],
+                http_status=r["http_status"],
+                redirect_chain=r["redirect_chain"] or [],
+                capture_failure_reason=r["capture_failure_reason"],
+                page_title=r["page_title"],
+                visible_text=r["visible_text"] or "",
+                detected_elements=r["detected_elements"] or {},
+                domain_intel=r["domain_intel"] or {},
+                screenshot_path=r["screenshot_path"],
+                screenshot_sha256=r["screenshot_sha256"],
+                html_path=r["html_path"],
+                html_sha256=r["html_sha256"],
+                captured_at=r["captured_at"],
+            )
+            if expected_hash != r["record_hash"]:
+                chain_valid = False
+                tampered_records.append({
+                    "id": rec_id,
+                    "reason": "Payload SHA-256 digest mismatch",
+                })
+
+            for path_col, hash_col, label in (
+                ("screenshot_path", "screenshot_sha256", "Screenshot"),
+                ("html_path", "html_sha256", "HTML"),
+            ):
+                fp = r[path_col]
+                expected_fp_hash = r[hash_col]
+                if fp and expected_fp_hash:
+                    if not os.path.exists(fp):
+                        chain_valid = False
+                        tampered_records.append({"id": rec_id, "file": fp, "reason": f"{label} artifact missing on disk"})
+                    else:
+                        h = hashlib.sha256()
+                        with open(fp, "rb") as f:
+                            for chunk in iter(lambda: f.read(65536), b""):
+                                h.update(chunk)
+                        if h.hexdigest() != expected_fp_hash:
+                            chain_valid = False
+                            tampered_records.append({"id": rec_id, "file": fp, "reason": f"{label} disk SHA-256 mismatch"})
+                        elif path_col == "screenshot_path":
+                            disk_files_verified += 1
 
         return {
             "chain_integrity": "INTACT" if chain_valid else "TAMPERED",

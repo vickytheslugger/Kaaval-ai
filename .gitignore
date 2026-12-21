@@ -22,6 +22,8 @@ npm-debug.log*
 # Forensic Evidence, Generated Legal Packs & Real Citizen Complaints (NEVER commit)
 evidence/
 backend/evidence/
+evidence_store/
+backend/evidence_store/
 evidence_vault/
 generated_docs/
 backend/generated_docs/

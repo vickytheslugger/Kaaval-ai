@@ -22,6 +22,7 @@ CREATE TABLE indicators (
     last_seen TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX idx_indicators_norm ON indicators(normalized_value);
+CREATE UNIQUE INDEX idx_indicators_unique_comp_type_val ON indicators(complaint_id, indicator_type, normalized_value);
 
 -- 3. Local & Authorised Blacklist Entries (Req f)
 CREATE TABLE blacklist_entries (

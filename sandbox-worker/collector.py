@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
 import dns.resolver
+import httpx
 import whois
 from bs4 import BeautifulSoup
 from PIL import Image
@@ -32,17 +33,30 @@ class CollectRequest(BaseModel):
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or (not ip.is_global)
+    )
+
 def is_blocked_host(hostname: str) -> Optional[str]:
     if not hostname:
         return "Empty hostname"
     host = hostname.lower().strip("[]")
     if host == ALLOWED_DEMO_HOST:
         return None
-    if host in ("localhost", "metadata.google.internal"):
+    if host in ("localhost", "metadata.google.internal") or host.endswith((".localhost", ".internal", ".local")):
         return f"Blocked internal host: {host}"
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        if _is_disallowed_ip(ip):
             return f"Blocked private/metadata IP: {host}"
         return None
     except ValueError:
@@ -50,12 +64,55 @@ def is_blocked_host(hostname: str) -> Optional[str]:
     try:
         infos = socket.getaddrinfo(host, None)
         for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raw_ip = info[4][0].split("%")[0]
+            ip = ipaddress.ip_address(raw_ip)
+            if _is_disallowed_ip(ip):
                 return f"Host {host} resolves to blocked private/metadata IP {ip}"
     except socket.gaierror:
         return "DNS_FAIL"
     return None
+
+def validate_url_target(target_url: str) -> Optional[str]:
+    parsed = urlparse(target_url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return f"Blocked URL scheme: {scheme or 'missing'}"
+    return is_blocked_host(parsed.hostname or "")
+
+async def resolve_and_validate_redirects(start_url: str, max_hops: int = 10) -> List[str]:
+    """Walk HTTP redirects hop-by-hop with follow_redirects=False, validating DNS/IP before each hop."""
+    chain: List[str] = [start_url]
+    current_url = start_url
+    async with httpx.AsyncClient(follow_redirects=False, verify=False, timeout=8.0) as client:
+        for _ in range(max_hops):
+            block_reason = validate_url_target(current_url)
+            if block_reason == "DNS_FAIL":
+                if len(chain) == 1:
+                    return ["DNS_FAIL"]
+                break
+            if block_reason:
+                raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {block_reason}")
+            try:
+                async with client.stream("GET", current_url) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("location")
+                        if not location:
+                            break
+                        next_url = urljoin(current_url, location)
+                        next_block = validate_url_target(next_url)
+                        if next_block and next_block != "DNS_FAIL":
+                            raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {next_block}")
+                        chain.append(next_url)
+                        if next_block == "DNS_FAIL":
+                            break
+                        current_url = next_url
+                        continue
+                    break
+            except HTTPException:
+                raise
+            except httpx.RequestError:
+                break
+    return chain
 
 def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo: bool = False) -> Dict[str, Any]:
     intel: Dict[str, Any] = {
@@ -175,12 +232,13 @@ async def collect_url(req: CollectRequest):
     target_domain = (req.domain or host).lower()
     captured_at = datetime.now(timezone.utc).isoformat()
 
-    # SSRF / Private-IP / Cloud Metadata Pre-Flight Gate
-    block_reason = is_blocked_host(host)
-    if block_reason and block_reason != "DNS_FAIL":
-        raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {block_reason}")
+    # SSRF / Private-IP / Cloud Metadata Pre-Flight & Hop-by-Hop Redirect Gate
+    pre_block = validate_url_target(url)
+    if pre_block and pre_block != "DNS_FAIL":
+        raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {pre_block}")
 
-    if block_reason == "DNS_FAIL":
+    validated_chain = await resolve_and_validate_redirects(url)
+    if validated_chain == ["DNS_FAIL"] or pre_block == "DNS_FAIL":
         return {
             "site_online": False,
             "original_url": url,
@@ -200,7 +258,7 @@ async def collect_url(req: CollectRequest):
             "captured_at": captured_at,
         }
 
-    redirect_chain: List[str] = [url]
+    redirect_chain: List[str] = list(validated_chain)
     response_headers: Dict[str, str] = {}
     http_status: Optional[int] = None
     final_url: Optional[str] = None
@@ -210,6 +268,7 @@ async def collect_url(req: CollectRequest):
     screenshot_bytes: Optional[bytes] = None
     decoded_qrs: List[str] = []
     err_msg = ""
+    ssrf_block_error: Optional[str] = None
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(
@@ -232,21 +291,54 @@ async def collect_url(req: CollectRequest):
         )
         page = await context.new_page()
 
-        # Mid-flight SSRF & private-IP guard on every sub-request and redirect
+        # Mid-flight hop-by-hop SSRF & private-IP guard on every request and 3xx redirect
         async def route_guard(route):
-            r_host = urlparse(route.request.url).hostname or ""
-            b = is_blocked_host(r_host)
-            if b:
-                await route.abort("blockedbyclient")
-            else:
+            nonlocal ssrf_block_error
+            req_url = route.request.url
+            scheme = (urlparse(req_url).scheme or "").lower()
+            if scheme not in ("http", "https"):
                 await route.continue_()
+                return
+
+            b = validate_url_target(req_url)
+            if b and b != "DNS_FAIL":
+                if route.request.is_navigation_request() and ssrf_block_error is None:
+                    ssrf_block_error = b
+                await route.abort("blockedbyclient")
+                return
+
+            try:
+                api_resp = await route.fetch(max_redirects=0)
+            except Exception:
+                await route.abort("failed")
+                return
+
+            if api_resp.status in (301, 302, 303, 307, 308):
+                loc = api_resp.headers.get("location") or api_resp.headers.get("Location")
+                if loc:
+                    next_url = urljoin(req_url, loc)
+                    if next_url not in redirect_chain:
+                        redirect_chain.append(next_url)
+                    b_redir = validate_url_target(next_url)
+                    if b_redir and b_redir != "DNS_FAIL":
+                        if route.request.is_navigation_request() and ssrf_block_error is None:
+                            ssrf_block_error = b_redir
+                        await api_resp.dispose()
+                        await route.abort("blockedbyclient")
+                        return
+
+            await route.fulfill(response=api_resp)
 
         await page.route("**/*", route_guard)
-        page.on("response", lambda r: redirect_chain.append(r.url) if r.status in (301, 302, 303, 307, 308) else None)
+        page.on("response", lambda r: redirect_chain.append(r.url) if r.status in (301, 302, 303, 307, 308) and r.url not in redirect_chain else None)
 
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            if ssrf_block_error:
+                raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {ssrf_block_error}")
             await page.wait_for_timeout(1500)
+            if ssrf_block_error:
+                raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {ssrf_block_error}")
             if resp:
                 http_status = resp.status
                 response_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -264,9 +356,13 @@ async def collect_url(req: CollectRequest):
                 img = Image.open(BytesIO(screenshot_bytes))
                 for qr in decode_qr(img):
                     decoded_qrs.append(qr.data.decode("utf-8", errors="ignore"))
+        except HTTPException:
+            raise
         except PWTimeout:
             err_msg = "Timeout"
         except Exception as e:
+            if ssrf_block_error:
+                raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {ssrf_block_error}")
             err_msg = str(e)
         finally:
             await context.close()

@@ -41,7 +41,35 @@ FREE_HOSTING_SUFFIXES = (
     ".workers.dev", ".godaddysites.com", ".myshopify.com",
 )
 
-TRUSTED_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".sbi")
+TRUSTED_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".res.in", ".mil.in", ".sbi")
+
+TRUSTED_OFFICIAL_DOMAINS = frozenset({
+    "sbi.co.in",
+    "onlinesbi.sbi",
+    "sbicard.com",
+    "tnpolice.gov.in",
+    "tangedco.org",
+    "tnebnet.org",
+    "irctc.co.in",
+    "rbi.org.in",
+    "npci.org.in",
+    "cert-in.org.in",
+    "hdfcbank.com",
+    "icicibank.com",
+    "axisbank.com",
+    "kotak.com",
+    "bankofbaroda.in",
+    "pnbindia.in",
+    "canarabank.com",
+    "unionbankofindia.co.in",
+    "indianbank.in",
+    "iob.in",
+    "indusind.com",
+    "yesbank.in",
+    "federalbank.co.in",
+    "idfcfirstbank.com",
+    "licindia.in",
+})
 
 RISKY_TLDS = (
     ".xyz", ".top", ".shop", ".site", ".cc", ".buzz", ".click", ".loan",
@@ -84,12 +112,57 @@ def _level_from_pct(pct: float, thresholds: Dict[str, float]) -> str:
         return "High"
     return "Critical"
 
+def is_trusted_official_domain(domain: str | None) -> bool:
+    """Return True if domain (or its apex) is an official Indian bank/government/public-utility portal."""
+    d_low = _apex_host(domain)
+    if not d_low or any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES):
+        return False
+    if any(d_low != sfx.lstrip(".") and d_low.endswith(sfx) for sfx in TRUSTED_GOV_SUFFIXES):
+        return True
+    return any(d_low == td or d_low.endswith("." + td) for td in TRUSTED_OFFICIAL_DOMAINS)
+
+_FRAUD_THEME_RULES: List[Tuple[List[str], Tuple[str, str, float]]] = [
+    ([r"\bapk\b", r"\bdownload\s+app\b", r"\binstall\s+apk\b", r"\bmalware\b"], ("Malware/APK-distribution website", "Malware/APK-distribution website", 0.92)),
+    ([r"\bdigital\s+arrest\b", r"\bcbi\b", r"\btrai\b", r"\benforcement\s+directorate\b", r"\bcustoms\s+parcel\b", r"\bpolice\s+impersonat", r"போலீஸ்"], ("Fake government website", "Impersonation/brand-abuse website", 0.91)),
+    ([r"\bslot\d*\b", r"\bbetting\b", r"\bgambling\b", r"\bcasino\b", r"\brummy\b", r"\baviator\b"], ("Illegal gambling/betting/gaming website", "Illegal gambling/betting/gaming website", 0.92)),
+    ([r"\bjob\b", r"\btask\b", r"\bpart[-\s]?time\b", r"\byoutube\s+like\b", r"\bprepaid\s+mission\b", r"\brecruitment\b", r"வேலை"], ("Fake job/recruitment website", "Fake job/recruitment website", 0.92)),
+    ([r"\bloan\b", r"\blending\b", r"\binstant\s+credit\b", r"\bquick_cash\b", r"கடன்"], ("Fake loan website", "Fake loan website", 0.91)),
+    ([r"\bzerodha\b", r"\bcrypto\b", r"\busdt\b", r"\btrading\b", r"\bstock\b", r"\bipo\b", r"\b300%\b", r"பங்கு"], ("Fake investment/trading website", "Cryptocurrency/virtual-asset scam website", 0.93)),
+    # Customer-care/refund checked before courier so bluedart-refund-desk.site maps accurately
+    ([r"\brefund\b", r"\bcustomer[-\s]?care\b", r"\bhelpline\b", r"\bsupport\s+desk\b"], ("Fake customer-care/support website", "Fake customer-care/support website", 0.90)),
+    ([r"\bcourier\b", r"\bbluedart\b", r"\bdtdc\b", r"\bfedex\b", r"\bindia\s+post\b", r"\bdelivery\b", r"\bparcel\b", r"கூரியர்"], ("Fake courier/delivery website", "Fake courier/delivery website", 0.90)),
+    ([r"\btangedco\b", r"\beb\s+bill\b", r"\belectricity\b", r"\bparivahan\b", r"\bchallan\b", r"\baadhaar\b"], ("Fake government website", "Phishing website", 0.89)),
+    ([r"\bhotel\b", r"\birctc\b", r"\bflight\b", r"\bticket\b", r"\bbooking\b", r"\bmakemytrip\b"], ("Fake hotel/travel/ticket-booking website", "Fake hotel/travel/ticket-booking website", 0.89)),
+    ([r"\bmatrimony\b", r"\bdating\b", r"\bshaadi\b"], ("Fake matrimony/dating scam website", "Fake matrimony/dating scam website", 0.89)),
+    ([r"\blottery\b", r"\bprize\b", r"\blucky\s+draw\b", r"\bkbc\b"], ("Lottery/prize/reward scam website", "Lottery/prize/reward scam website", 0.90)),
+    ([r"\bflipkart\b", r"\bamazon\b", r"\biphone\b", r"\bbigsale\b", r"\bproduto\b", r"\.shop\b", r"ஐபோன்"], ("Fake e-commerce/shopping website", "Fake e-commerce/shopping website", 0.91)),
+    ([r"\bsbi\b", r"\bhdfc\b", r"\bicici\b", r"\baxis\b", r"\bkyc\b", r"\bnetbanking\b", r"\byono\b", r"\bsign[-\s]?in\b", r"\bxfinity\b", r"\bpaypal\b", r"\bbank\b", r"வங்கி"], ("Fake banking/financial website", "Phishing website", 0.93)),
+]
+
+def _sanitize_narrative_for_classification(narrative: str) -> str:
+    clean_narr = re.sub(r"\b[\w.\-]+@[a-zA-Z]+\b", "", narrative or "")
+    return re.sub(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", "", clean_narr)
+
+def extract_narrative_fraud_context(narrative: str) -> str:
+    """Summarize the fraud scenario described in the victim narrative independent of target domain verdict."""
+    clean_narr = _sanitize_narrative_for_classification(narrative).lower()
+    for patterns, (_, fraud_label, _) in _FRAUD_THEME_RULES:
+        if _has_any_pattern(clean_narr, patterns):
+            return fraud_label
+    if _has_any_pattern(clean_narr, VICTIM_LOSS_PATTERNS):
+        return "Other cyber-fraud incident"
+    return "None detected"
+
 def _llm_classify_fallback(domain: str, narrative: str, page_title: str, visible_text: str) -> Tuple[str, str, float]:
     prompt = (
-        "You are a Tamil Nadu Police Cyber Crime classifier. Classify this incident into EXACTLY ONE category "
-        f"from this list:\n{json.dumps(VALID_21_CATEGORIES)}\n\n"
-        f"Domain: {domain}\nPage Title: {page_title}\n"
-        f"Complaint Narrative: {narrative[:600]}\nPage Text: {visible_text[:400]}\n\n"
+        "You are a Tamil Nadu Police Cyber Crime classifier. Classify the TARGET DOMAIN/WEBSITE itself "
+        "(NOT just the victim's narrative story) into EXACTLY ONE category from this list:\n"
+        f"{json.dumps(VALID_21_CATEGORIES)}\n\n"
+        "Important: Separate narrative fraud context from the target domain verdict. If the target domain is "
+        "a genuine official bank or government website merely mentioned in a complaint narrative, classify it as "
+        '"Benign/legitimate website".\n\n'
+        f"Target Domain: {domain}\nPage Title: {page_title}\n"
+        f"Complaint Narrative Context: {narrative[:600]}\nPage Text: {visible_text[:400]}\n\n"
         'Return ONLY valid JSON: {"website_type": "<one from list>", "fraud_type": "<one from list>", "confidence": 0.85}'
     )
     try:
@@ -123,9 +196,13 @@ def classify_fraud_type(
     if is_benign:
         return ("Benign/legitimate website", "Benign/legitimate website", 0.98)
 
+    # Trusted official bank/government domains must never inherit a phishing verdict from victim narrative keywords
+    if is_trusted_official_domain(domain) and not is_lookalike and blacklist_status not in ("Confirmed Blacklisted", "Reported"):
+        return ("Benign/legitimate website", "Benign/legitimate website", 0.97)
+
     has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
 
-    # Protect established/gov clean domains when telemetry is low-risk and narrative shows normal non-fraud usage
+    # Protect established clean domains when telemetry is low-risk and narrative shows normal non-fraud usage
     if (
         is_established_clean
         and website_risk_pct < 20.0
@@ -136,39 +213,12 @@ def classify_fraud_type(
     ):
         return ("Benign/legitimate website", "Benign/legitimate website", 0.94)
 
-    clean_narr = re.sub(r"\b[\w.\-]+@[a-zA-Z]+\b", "", narrative)
-    clean_narr = re.sub(r"\b[A-Z]{4}0[A-Z0-9]{6}\b", "", clean_narr)
+    clean_narr = _sanitize_narrative_for_classification(narrative)
     text = f"{domain} {page_title} {clean_narr} {visible_text[:400]}".lower()
 
-    if _has_any_pattern(text, [r"\bapk\b", r"\bdownload\s+app\b", r"\binstall\s+apk\b", r"\bmalware\b"]):
-        return ("Malware/APK-distribution website", "Malware/APK-distribution website", 0.92)
-    if _has_any_pattern(text, [r"\bdigital\s+arrest\b", r"\bcbi\b", r"\btrai\b", r"\benforcement\s+directorate\b", r"\bcustoms\s+parcel\b", r"\bpolice\s+impersonat", r"போலீஸ்"]):
-        return ("Fake government website", "Impersonation/brand-abuse website", 0.91)
-    if _has_any_pattern(text, [r"\bslot\d*\b", r"\bbetting\b", r"\bgambling\b", r"\bcasino\b", r"\brummy\b", r"\baviator\b"]):
-        return ("Illegal gambling/betting/gaming website", "Illegal gambling/betting/gaming website", 0.92)
-    if _has_any_pattern(text, [r"\bjob\b", r"\btask\b", r"\bpart[-\s]?time\b", r"\byoutube\s+like\b", r"\bprepaid\s+mission\b", r"\brecruitment\b", r"வேலை"]):
-        return ("Fake job/recruitment website", "Fake job/recruitment website", 0.92)
-    if _has_any_pattern(text, [r"\bloan\b", r"\blending\b", r"\binstant\s+credit\b", r"\bquick_cash\b", r"கடன்"]):
-        return ("Fake loan website", "Fake loan website", 0.91)
-    if _has_any_pattern(text, [r"\bzerodha\b", r"\bcrypto\b", r"\busdt\b", r"\btrading\b", r"\bstock\b", r"\bipo\b", r"\b300%\b", r"பங்கு"]):
-        return ("Fake investment/trading website", "Cryptocurrency/virtual-asset scam website", 0.93)
-    # Customer-care/refund checked before courier so bluedart-refund-desk.site maps accurately
-    if _has_any_pattern(text, [r"\brefund\b", r"\bcustomer[-\s]?care\b", r"\bhelpline\b", r"\bsupport\s+desk\b"]):
-        return ("Fake customer-care/support website", "Fake customer-care/support website", 0.90)
-    if _has_any_pattern(text, [r"\bcourier\b", r"\bbluedart\b", r"\bdtdc\b", r"\bfedex\b", r"\bindia\s+post\b", r"\bdelivery\b", r"\bparcel\b", r"கூரியர்"]):
-        return ("Fake courier/delivery website", "Fake courier/delivery website", 0.90)
-    if _has_any_pattern(text, [r"\btangedco\b", r"\beb\s+bill\b", r"\belectricity\b", r"\bparivahan\b", r"\bchallan\b", r"\baadhaar\b"]):
-        return ("Fake government website", "Phishing website", 0.89)
-    if _has_any_pattern(text, [r"\bhotel\b", r"\birctc\b", r"\bflight\b", r"\bticket\b", r"\bbooking\b", r"\bmakemytrip\b"]):
-        return ("Fake hotel/travel/ticket-booking website", "Fake hotel/travel/ticket-booking website", 0.89)
-    if _has_any_pattern(text, [r"\bmatrimony\b", r"\bdating\b", r"\bshaadi\b"]):
-        return ("Fake matrimony/dating scam website", "Fake matrimony/dating scam website", 0.89)
-    if _has_any_pattern(text, [r"\blottery\b", r"\bprize\b", r"\blucky\s+draw\b", r"\bkbc\b"]):
-        return ("Lottery/prize/reward scam website", "Lottery/prize/reward scam website", 0.90)
-    if _has_any_pattern(text, [r"\bflipkart\b", r"\bamazon\b", r"\biphone\b", r"\bbigsale\b", r"\bproduto\b", r"\.shop\b", r"ஐபோன்"]):
-        return ("Fake e-commerce/shopping website", "Fake e-commerce/shopping website", 0.91)
-    if _has_any_pattern(text, [r"\bsbi\b", r"\bhdfc\b", r"\bicici\b", r"\baxis\b", r"\bkyc\b", r"\bnetbanking\b", r"\byono\b", r"\bsign[-\s]?in\b", r"\bxfinity\b", r"\bpaypal\b", r"\bbank\b", r"வங்கி"]):
-        return ("Fake banking/financial website", "Phishing website", 0.93)
+    for patterns, verdict in _FRAUD_THEME_RULES:
+        if _has_any_pattern(text, patterns):
+            return verdict
 
     return _llm_classify_fallback(domain, narrative, page_title, visible_text)
 
@@ -193,13 +243,16 @@ def evaluate_dual_risk(
 
     age = dom_intel.get("domain_age_days")
     is_free_host = any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES)
-    is_gov_trusted = any(d_low.endswith(sfx) for sfx in TRUSTED_GOV_SUFFIXES)
+    is_trusted_official = is_trusted_official_domain(d_low)
     is_risky_tld = any(d_low.endswith(tld) for tld in RISKY_TLDS)
     has_lure_token = any(tok in d_low for tok in LURE_HOST_TOKENS)
     has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
 
-    # An established domain (>= 3 years old) or official gov/sbi TLD is NOT treated as suspicious infrastructure
-    is_established_clean = (not is_free_host) and (is_gov_trusted or (age is not None and age >= 1095 and not has_victim_loss))
+    # An established domain (>= 3 years old) or trusted official Indian bank/gov domain is NOT suspicious infrastructure
+    is_established_clean = (not is_free_host) and (
+        (is_trusted_official and not is_lookalike and blacklist_status not in ("Confirmed Blacklisted", "Reported"))
+        or (age is not None and age >= 1095 and not has_victim_loss)
+    )
 
     # Dynamic DB checks
     shared_ip_count = 0
@@ -320,9 +373,9 @@ def evaluate_dual_risk(
             reason = f"Suspicious URL redirection observed ({len(rchain)} hops)."
         elif rid == "COR_01" and blacklist_status in ("Confirmed Blacklisted", "Reported"):
             reason = f"Matched authorised threat list with status: {blacklist_status}."
-        elif rid == "COR_02" and correlation_status in ("Previously Reported", "Blacklisted"):
+        elif rid == "COR_02" and correlation_status in ("Previously Reported", "Blacklisted") and not is_benign and not is_established_clean:
             reason = "Indicator appears in prior NCRP complaint history."
-        elif rid == "COR_04" and shared_payment_contact:
+        elif rid == "COR_04" and shared_payment_contact and not is_benign and not is_established_clean:
             reason = "Complaint shares a repeated UPI/phone/account identifier seen across multiple complaints."
 
         if reason:
@@ -438,6 +491,8 @@ def evaluate_dual_risk(
         )
         assessment_id = str(cur.fetchone()["id"])
 
+    narrative_fraud_context = extract_narrative_fraud_context(narrative)
+
     return {
         "assessment_id": assessment_id,
         "domain": domain,
@@ -449,6 +504,7 @@ def evaluate_dual_risk(
         "ai_website_type": website_type,
         "ai_fraud_type": fraud_type,
         "ai_confidence": confidence,
+        "narrative_fraud_context": narrative_fraud_context,
         "action_recommended": action_rec,
         "website_flags_count": len(web_triggered),
         "payment_flags_count": len(pay_triggered),
