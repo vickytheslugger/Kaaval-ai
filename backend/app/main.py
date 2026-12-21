@@ -2,12 +2,22 @@ import io
 import json
 from typing import Optional
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, Query, HTTPException
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.app.auth import (
+    LoginRequest,
+    authenticate_station_user,
+    get_current_user,
+    issue_access_token,
+    list_public_roles,
+    require_roles,
+    revoke_token,
+)
 from backend.app.db.connection import get_db_conn
 from backend.app.agents.extractor import extract_indicators
 from backend.app.agents.correlator import correlate_indicator
+from backend.app.agents.workflow import run_agentic_investigation
 
 app = FastAPI(
     title="Kaaval-AI — Zone A Investigation Core",
@@ -34,10 +44,31 @@ def health_check():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/auth/roles")
+def get_station_roles():
+    return {"roles": list_public_roles()}
+
+@app.post("/api/auth/login")
+def login_station_user(req: LoginRequest):
+    user = authenticate_station_user(req.username, req.password)
+    token = issue_access_token(user)
+    return {"access_token": token, "token_type": "bearer", "user": user}
+
+@app.get("/api/auth/me")
+def get_authenticated_user(current_user: dict = Depends(get_current_user)):
+    return {"user": current_user}
+
+@app.post("/api/auth/logout")
+def logout_station_user(authorization: Optional[str] = Header(default=None), current_user: dict = Depends(get_current_user)):
+    if authorization and authorization.lower().startswith("bearer "):
+        revoke_token(authorization.split(" ", 1)[1].strip())
+    return {"status": "logged_out", "username": current_user["sub"]}
+
 @app.post("/api/ingest/ncrp")
 async def ingest_ncrp_file(
     file: UploadFile = File(...),
     use_llm: bool = Query(True, description="Enable local Ollama qwen3.5:4b contextual extraction"),
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
 ):
     raw_bytes = await file.read()
     filename = file.filename or "upload.csv"
@@ -201,7 +232,10 @@ async def ingest_ncrp_file(
     }
 
 @app.post("/api/ingest/transactions")
-async def ingest_transactions(file: UploadFile = File(...)):
+async def ingest_transactions(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+):
     raw_bytes = await file.read()
     df = pd.read_csv(io.BytesIO(raw_bytes))
 
@@ -270,9 +304,8 @@ from typing import Optional
 from backend.app.ingestion.doc_parser import parse_complaint_document
 
 
-@app.post("/api/pipeline/run")
-def run_enrichment_and_scoring(force_rescan: bool = False, complaint_id: Optional[str] = None):
-    """Incremental Zone B pipeline: evaluates only unassessed domains unless force_rescan=True."""
+def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional[str] = None, use_llm: bool = True):
+    """Incremental LangGraph 4-agent pipeline: TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent."""
     conn = get_db_conn()
     results = []
     try:
@@ -339,19 +372,18 @@ def run_enrichment_and_scoring(force_rescan: bool = False, complaint_id: Optiona
                     u_row = cur_u.fetchone()
 
             url = u_row["raw_value"] if (u_row and u_row["raw_value"].startswith("http")) else f"https://{dom}"
-            zone_b = collect_via_zone_b(conn, str(row["indicator_id"]), dom, url)
-            lookalike = check_typosquat(dom)["is_lookalike"]
-            assessment = evaluate_dual_risk(
+            assessment = run_agentic_investigation(
                 conn=conn,
                 indicator_id=str(row["indicator_id"]),
+                complaint_id=str(row["complaint_id"]),
+                ncrp_complaint_id=row["ncrp_complaint_id"],
                 domain=dom,
+                original_url=url,
                 narrative=row["raw_narrative"],
                 correlation_status=row["correlation_status"],
                 blacklist_status=row["blacklist_status"],
-                is_lookalike=lookalike,
-                zone_b=zone_b,
+                use_llm=use_llm,
             )
-            assessment["ncrp_complaint_id"] = row["ncrp_complaint_id"]
             results.append(assessment)
 
         conn.commit()
@@ -363,8 +395,19 @@ def run_enrichment_and_scoring(force_rescan: bool = False, complaint_id: Optiona
     return {
         "domains_evaluated": len(results),
         "incremental_mode": not force_rescan,
+        "orchestrator": "LangGraph (TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent)",
         "assessments": results,
     }
+
+
+@app.post("/api/pipeline/run")
+def run_enrichment_and_scoring(
+    force_rescan: bool = False,
+    complaint_id: Optional[str] = None,
+    use_llm: bool = True,
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+):
+    return _execute_agentic_pipeline(force_rescan=force_rescan, complaint_id=complaint_id, use_llm=use_llm)
 
 
 @app.post("/api/ingest/letter")
@@ -373,6 +416,7 @@ async def ingest_complaint_letter(
     use_llm: bool = True,
     auto_scan: bool = True,
     complaint_id: Optional[str] = None,
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
 ):
     """Ingests a single real citizen complaint letter (.pdf, .docx, .doc, .txt) with zero duplicates."""
     raw_bytes = await file.read()
@@ -485,7 +529,7 @@ async def ingest_complaint_letter(
     domain_indicators = [x for x in row_indicators if x["type"] == "domain"]
     scan_res = {"domains_evaluated": 0, "assessments": []}
     if auto_scan and domain_indicators:
-        scan_res = run_enrichment_and_scoring(force_rescan=False, complaint_id=ncrp_id)
+        scan_res = _execute_agentic_pipeline(force_rescan=False, complaint_id=ncrp_id, use_llm=use_llm)
 
     note = (
         f"Ingested {ncrp_id} ({parsed['format'].upper()}): {len(row_indicators)} indicators found, "
@@ -520,7 +564,8 @@ def list_assessments():
                            r.id, c.ncrp_complaint_id, i.normalized_value AS domain,
                            r.website_risk_pct, r.payment_risk_pct, r.risk_level,
                            r.ai_website_type, r.ai_fraud_type, r.ai_confidence,
-                           r.officer_verification_status, r.action_recommended,
+                           r.officer_verification_status, r.nodal_approval_status,
+                           r.action_recommended, r.agent_trace,
                            e.http_status, e.capture_failure_reason, e.record_hash,
                            (e.http_status IS NOT NULL AND e.capture_failure_reason IS NULL) AS site_online
                     FROM risk_assessments r
@@ -554,7 +599,11 @@ class OfficerReviewRequest(BaseModel):
     action_recommended: str = "Notice"  # Monitor | Verify | Block | Notice | Other
 
 @app.post("/api/assessments/{assessment_id}/verify")
-def verify_assessment(assessment_id: str, review: OfficerReviewRequest):
+def verify_assessment(
+    assessment_id: str,
+    review: OfficerReviewRequest,
+    current_user: dict = Depends(require_roles("investigating_officer", "nodal_officer")),
+):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -635,8 +684,15 @@ def verify_assessment(assessment_id: str, review: OfficerReviewRequest):
     finally:
         conn.close()
 
+class NodalApprovalRequest(BaseModel):
+    decision: str = "Approved"  # Approved | Rejected
+    remarks: str = ""
+
 @app.post("/api/assessments/{assessment_id}/generate-legal")
-def generate_legal_pack(assessment_id: str):
+def generate_legal_pack(
+    assessment_id: str,
+    current_user: dict = Depends(require_roles("investigating_officer", "nodal_officer")),
+):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -662,7 +718,7 @@ def generate_legal_pack(assessment_id: str):
             if rec["officer_verification_status"] != "Confirmed":
                 raise HTTPException(
                     status_code=403,
-                    detail="Human-in-the-Loop Gate: Officer must confirm this assessment before generating legal notices.",
+                    detail="Human-in-the-Loop Gate: Investigating Officer must confirm this assessment before generating statutory drafts.",
                 )
 
             dom_intel = rec["domain_intel"] or {}
@@ -671,18 +727,104 @@ def generate_legal_pack(assessment_id: str):
             payload["hosting_ip"] = dom_intel.get("ip")
             payload["registrar"] = dom_intel.get("registrar")
 
-            sec79_path = generate_section_79_notice(payload)
             sec63_path = generate_section_63_bsa_certificate(payload)
             bnss_path = generate_bnss_freeze_draft(payload)
+            sec79_path = None
+            sec79_status = "Pending Nodal Officer (DIG) Approval"
+            if rec.get("nodal_approval_status") == "Approved":
+                sec79_path = generate_section_79_notice(payload)
+                sec79_status = f"Approved by {rec.get('nodal_approved_by')}"
 
             return {
                 "human_in_the_loop_verified_by": rec["verified_by"],
+                "nodal_approval_status": rec.get("nodal_approval_status") or "Pending",
+                "section_79_3b_status": sec79_status,
                 "generated_documents": {
                     "section_79_3b_notice": sec79_path,
                     "section_63_4c_bsa_certificate": sec63_path,
                     "optional_bnss_freeze_draft": bnss_path,
                 },
             }
+    finally:
+        conn.close()
+
+@app.post("/api/assessments/{assessment_id}/approve-takedown")
+def approve_sec79_takedown(
+    assessment_id: str,
+    approval: NodalApprovalRequest,
+    current_user: dict = Depends(require_roles("nodal_officer")),
+):
+    """Nodal Officer (DIG) final approval gate for issuing Sec 79(3)(b) IT Act takedown notice."""
+    decision = approval.decision if approval.decision in ("Approved", "Rejected") else "Approved"
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.*, c.ncrp_complaint_id, i.normalized_value AS domain,
+                       e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
+                       e.domain_intel, e.screenshot_sha256, e.html_sha256,
+                       e.prev_record_hash, e.record_hash, e.captured_at
+                FROM risk_assessments r
+                JOIN indicators i ON i.id = r.indicator_id
+                JOIN complaints c ON c.id = i.complaint_id
+                LEFT JOIN evidence_vault e ON e.id = r.evidence_id
+                WHERE r.id = %s
+                """,
+                (assessment_id,),
+            )
+            rec = cur.fetchone()
+            if not rec:
+                raise HTTPException(status_code=404, detail="Assessment not found")
+
+            if rec["officer_verification_status"] != "Confirmed":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Human-in-the-Loop Gate: Investigating Officer must confirm this assessment before Nodal takedown approval.",
+                )
+
+            approver = current_user["officer_id"]
+            cur.execute(
+                """
+                UPDATE risk_assessments
+                SET nodal_approval_status = %s,
+                    nodal_approved_by = %s,
+                    nodal_approved_at = NOW(),
+                    nodal_remarks = %s
+                WHERE id = %s
+                """,
+                (decision, approver, approval.remarks, assessment_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (
+                    approver,
+                    "NODAL_TAKEDOWN_APPROVAL",
+                    "risk_assessment",
+                    assessment_id,
+                    json.dumps({"decision": decision, "remarks": approval.remarks}),
+                ),
+            )
+        conn.commit()
+
+        sec79_path = None
+        if decision == "Approved":
+            dom_intel = rec["domain_intel"] or {}
+            payload = dict(rec)
+            payload["final_category"] = rec["officer_final_category"] or rec["ai_fraud_type"]
+            payload["hosting_ip"] = dom_intel.get("ip")
+            payload["registrar"] = dom_intel.get("registrar")
+            payload["verified_by"] = f"{rec['verified_by']} | Nodal Approver: {approver}"
+            sec79_path = generate_section_79_notice(payload)
+
+        return {
+            "status": decision,
+            "nodal_approved_by": approver,
+            "section_79_3b_notice": sec79_path,
+        }
     finally:
         conn.close()
 
@@ -855,7 +997,10 @@ class RulesUpdateRequest(BaseModel):
     officer_id: str = "Admin_CyberCrime_TN"
 
 @app.post("/api/rules")
-def update_rules_yaml(req: RulesUpdateRequest):
+def update_rules_yaml(
+    req: RulesUpdateRequest,
+    current_user: dict = Depends(require_roles("nodal_officer")),
+):
     try:
         parsed = yaml.safe_load(req.raw_yaml)
         if not isinstance(parsed, dict) or "thresholds" not in parsed:
@@ -980,7 +1125,9 @@ def verify_evidence_chain():
         conn.close()
 
 @app.post("/api/monitor/check-drift")
-def check_monitored_drift():
+def check_monitored_drift(
+    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+):
     """Periodic monitoring check for active/high-risk domains (Req p): detects content/hash drift."""
     from backend.app.agents.zone_b_client import DEMO_TARGET_MAP, ZONE_B_URL
     import httpx
@@ -1029,9 +1176,14 @@ def check_monitored_drift():
 
 
 @app.delete("/api/complaints/{ncrp_complaint_id:path}")
-def delete_complaint(ncrp_complaint_id: str, deleted_by: str = "officer_ui"):
+def delete_complaint(
+    ncrp_complaint_id: str,
+    deleted_by: Optional[str] = None,
+    current_user: dict = Depends(require_roles("nodal_officer")),
+):
     """Deletes a complaint and all linked indicators/assessments/evidence while preserving an immutable audit_log entry."""
     import os
+    actor_id = deleted_by or current_user["officer_id"]
 
     conn = get_db_conn()
     files_to_remove = []
@@ -1102,7 +1254,7 @@ def delete_complaint(ncrp_complaint_id: str, deleted_by: str = "officer_ui"):
                 VALUES (%s, %s, %s, %s, %s)
                 """,
                 (
-                    deleted_by,
+                    actor_id,
                     "DELETE_COMPLAINT",
                     "complaint",
                     comp_id,

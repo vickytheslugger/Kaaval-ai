@@ -133,3 +133,29 @@ textarea.yaml { font-family: Consolas, monospace; font-size: 12px; min-height: 4
   background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.35); color: #bae6fd;
 }
 .graph-wrap { background: #020617; border: 1px solid var(--border); border-radius: 10px; overflow: auto; }
+.auth-bar {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 10px; padding: 10px 14px; background: var(--panel-alt);
+  border: 1px solid var(--border); border-radius: 10px; margin-bottom: 14px; font-size: 12px;
+}
+.auth-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.auth-controls .input, .auth-controls select { width: auto; min-width: 170px; padding: 6px 10px; font-size: 12px; }
+.role-pill {
+  font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px;
+  text-transform: uppercase; letter-spacing: 0.4px;
+}
+.role-pill.analyst { background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.4); }
+.role-pill.investigating_officer { background: rgba(234,179,8,0.16); color: #fde047; border: 1px solid rgba(234,179,8,0.4); }
+.role-pill.nodal_officer { background: rgba(34,197,94,0.16); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+.trace-timeline { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+.trace-step {
+  background: #020617; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 8px; padding: 10px 12px; font-size: 12px;
+}
+.trace-step.retried_mobile { border-left-color: #f59e0b; }
+.trace-step.blocked { border-left-color: #ef4444; }
+.trace-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.trace-chip {
+  font-size: 11px; padding: 2px 7px; border-radius: 6px;
+  background: var(--panel-alt); border: 1px solid var(--border); color: #cbd5e1;
+}

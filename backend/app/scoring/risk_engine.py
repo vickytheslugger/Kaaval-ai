@@ -4,7 +4,7 @@ import yaml
 import httpx
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Tuple, Optional
 
 RULES_PATH = Path("config/rules.yaml")
 OLLAMA_URL = "http://127.0.0.1:11434/api/generate"
@@ -222,42 +222,14 @@ def classify_fraud_type(
 
     return _llm_classify_fallback(domain, narrative, page_title, visible_text)
 
-def evaluate_dual_risk(
-    conn,
-    indicator_id: str,
-    domain: str,
-    narrative: str,
-    correlation_status: str,
-    blacklist_status: str,
-    is_lookalike: bool,
-    zone_b: Dict[str, Any],
-) -> Dict[str, Any]:
-    rules = load_rules()
-    thresholds = rules["thresholds"]
-    d_low = domain.lower().removeprefix("www.")
-    site_online = zone_b["site_online"]
-    dom_intel = zone_b["domain_intel"] or {}
-    elems = zone_b["detected_elements"] or {}
-    pay = zone_b["payment_signals"] or {}
-    is_benign = correlation_status == "Whitelisted or Benign"
-
-    age = dom_intel.get("domain_age_days")
-    is_free_host = any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES)
-    is_trusted_official = is_trusted_official_domain(d_low)
-    is_risky_tld = any(d_low.endswith(tld) for tld in RISKY_TLDS)
-    has_lure_token = any(tok in d_low for tok in LURE_HOST_TOKENS)
-    has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
-
-    # An established domain (>= 3 years old) or trusted official Indian bank/gov domain is NOT suspicious infrastructure
-    is_established_clean = (not is_free_host) and (
-        (is_trusted_official and not is_lookalike and blacklist_status not in ("Confirmed Blacklisted", "Reported"))
-        or (age is not None and age >= 1095 and not has_victim_loss)
-    )
-
-    # Dynamic DB checks
+def compute_correlation_signals(conn, indicator_id: str, dom_intel: Dict[str, Any]) -> Dict[str, Any]:
+    """Query PostgreSQL for shared hosting IP clusters, repeat payment handles, and flagged mule links."""
     shared_ip_count = 0
     shared_payment_contact = False
     multi_upi_same_complaint = False
+    flagged_mule_links: List[str] = []
+    linked_complaint_count = 0
+
     with conn.cursor() as cur:
         ip_val = dom_intel.get("ip")
         if ip_val:
@@ -289,13 +261,72 @@ def evaluate_dual_risk(
                 (cid,),
             )
             sc = cur.fetchone()
-            shared_payment_contact = bool(sc and sc["linked_complaints"] >= 2)
+            linked_complaint_count = sc["linked_complaints"] if sc else 0
+            shared_payment_contact = linked_complaint_count >= 2
 
             cur.execute(
                 "SELECT COUNT(DISTINCT normalized_value) AS cnt FROM indicators WHERE complaint_id = %s AND indicator_type = 'upi_id'",
                 (cid,),
             )
             multi_upi_same_complaint = cur.fetchone()["cnt"] >= 2
+
+            cur.execute(
+                """
+                SELECT DISTINCT t.receiver_account
+                FROM transactions t
+                WHERE t.complaint_id = %s AND t.flagged_for_investigation = TRUE
+                """,
+                (cid,),
+            )
+            flagged_mule_links = [r["receiver_account"] for r in cur.fetchall()]
+
+    return {
+        "shared_ip_count": shared_ip_count,
+        "shared_payment_contact": shared_payment_contact,
+        "linked_complaint_count": linked_complaint_count,
+        "multi_upi_same_complaint": multi_upi_same_complaint,
+        "flagged_mule_links": flagged_mule_links,
+    }
+
+def evaluate_dual_risk(
+    conn,
+    indicator_id: str,
+    domain: str,
+    narrative: str,
+    correlation_status: str,
+    blacklist_status: str,
+    is_lookalike: bool,
+    zone_b: Dict[str, Any],
+    agent_trace: Optional[List[Dict[str, Any]]] = None,
+    correlation_signals: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    rules = load_rules()
+    thresholds = rules["thresholds"]
+    d_low = domain.lower().removeprefix("www.")
+    site_online = zone_b["site_online"]
+    dom_intel = zone_b["domain_intel"] or {}
+    elems = zone_b["detected_elements"] or {}
+    pay = zone_b["payment_signals"] or {}
+    is_benign = correlation_status == "Whitelisted or Benign"
+
+    age = dom_intel.get("domain_age_days")
+    is_free_host = any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES)
+    is_trusted_official = is_trusted_official_domain(d_low)
+    is_risky_tld = any(d_low.endswith(tld) for tld in RISKY_TLDS)
+    has_lure_token = any(tok in d_low for tok in LURE_HOST_TOKENS)
+    has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
+
+    # An established domain (>= 3 years old) or trusted official Indian bank/gov domain is NOT suspicious infrastructure
+    is_established_clean = (not is_free_host) and (
+        (is_trusted_official and not is_lookalike and blacklist_status not in ("Confirmed Blacklisted", "Reported"))
+        or (age is not None and age >= 1095 and not has_victim_loss)
+    )
+
+    # Dynamic DB checks (reusing precomputed CorrelationAgent signals when available)
+    corr_sig = correlation_signals if correlation_signals is not None else compute_correlation_signals(conn, indicator_id, dom_intel)
+    shared_ip_count = corr_sig["shared_ip_count"]
+    shared_payment_contact = corr_sig["shared_payment_contact"]
+    multi_upi_same_complaint = corr_sig["multi_upi_same_complaint"]
 
     # Determine suspicious redirect (cross-domain OR mock-scams redirect, ignoring benign www. -> apex redirects)
     rchain = zone_b.get("redirect_chain") or []
@@ -462,9 +493,9 @@ def evaluate_dual_risk(
                 illegal_gateway_indicator, payment_red_flags, payment_risk_pct,
                 website_red_flags, applicable_criteria_count, weighted_risk_score,
                 website_risk_pct, risk_level, ai_website_type, ai_fraud_type,
-                ai_confidence, action_recommended
+                ai_confidence, agent_trace, action_recommended
             )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id
             """,
             (
@@ -486,6 +517,7 @@ def evaluate_dual_risk(
                 website_type,
                 fraud_type,
                 confidence,
+                json.dumps(agent_trace or []),
                 action_rec,
             ),
         )
@@ -505,6 +537,7 @@ def evaluate_dual_risk(
         "ai_fraud_type": fraud_type,
         "ai_confidence": confidence,
         "narrative_fraud_context": narrative_fraud_context,
+        "agent_trace": agent_trace or [],
         "action_recommended": action_rec,
         "website_flags_count": len(web_triggered),
         "payment_flags_count": len(pay_triggered),

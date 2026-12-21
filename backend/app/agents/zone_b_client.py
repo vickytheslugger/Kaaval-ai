@@ -104,36 +104,47 @@ def _derive_payment_signals(domain: str, visible_text: str, elems: Dict[str, Any
         "qr_embedded": has_qr,
     }
 
-def collect_via_zone_b(conn, indicator_id: str, domain: str, original_url: str) -> Dict[str, Any]:
+def fetch_zone_b_raw(domain: str, original_url: str, mobile_emulation: bool = False) -> Dict[str, Any]:
+    """Call Zone B collector with optional mobile Android Chrome en-IN emulation and verify artifact SHA-256."""
     d = domain.lower()
     target_url = DEMO_TARGET_MAP.get(d, original_url)
     now = datetime.now(timezone.utc).isoformat()
+    ssrf_blocked = False
 
     try:
         with httpx.Client(timeout=65.0) as client:
-            resp = client.post(f"{ZONE_B_URL}/collect", json={"url": target_url, "domain": d})
+            resp = client.post(
+                f"{ZONE_B_URL}/collect",
+                json={"url": target_url, "domain": d, "mobile_emulation": mobile_emulation},
+            )
             if resp.status_code == 403:
+                ssrf_blocked = True
                 zb = {
                     "site_online": False,
+                    "http_status": 403,
                     "capture_failure_reason": "Access denied",
                     "domain_intel": {},
                     "detected_elements": {},
                     "decoded_qr_payloads": [],
                     "redirect_chain": [original_url],
                     "captured_at": now,
+                    "ssrf_blocked": True,
                 }
             else:
                 resp.raise_for_status()
                 zb = resp.json()
+                zb["ssrf_blocked"] = False
     except Exception as e:
         zb = {
             "site_online": False,
+            "http_status": None,
             "capture_failure_reason": "Timeout" if isinstance(e, httpx.TimeoutException) or "timeout" in str(e).lower() else "Page unavailable",
             "domain_intel": {},
             "detected_elements": {},
             "decoded_qr_payloads": [],
             "redirect_chain": [original_url],
             "captured_at": now,
+            "ssrf_blocked": ssrf_blocked,
         }
 
     # Strict cross-zone SHA-256 verification
@@ -142,9 +153,16 @@ def collect_via_zone_b(conn, indicator_id: str, domain: str, original_url: str) 
     if not _verify_file_sha256(zb.get("html_path"), zb.get("html_sha256")):
         raise RuntimeError(f"Cross-Zone Integrity Failure: HTML SHA-256 mismatch for {domain}")
 
+    zb["mobile_emulation"] = mobile_emulation
+    return zb
+
+def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str, zb: Dict[str, Any]) -> Dict[str, Any]:
+    """Persist a verified Zone B capture into the hash-chained evidence_vault table."""
+    d = domain.lower()
+    now = datetime.now(timezone.utc).isoformat()
     dedup_chain = list(dict.fromkeys(zb.get("redirect_chain") or [original_url]))
     decoded_qrs = zb.get("decoded_qr_payloads") or []
-    elems = zb.get("detected_elements") or {}
+    elems = dict(zb.get("detected_elements") or {})
     elems["decoded_qr_payloads"] = decoded_qrs
 
     pay_signals = _derive_payment_signals(d, zb.get("visible_text") or "", elems, decoded_qrs)
@@ -218,12 +236,17 @@ def collect_via_zone_b(conn, indicator_id: str, domain: str, original_url: str) 
         "redirect_chain": dedup_chain,
         "capture_failure_reason": zb.get("capture_failure_reason"),
         "page_title": zb.get("page_title"),
-        "visible_text": zb.get("visible_text") or "",
+        "visible_text": visible_text,
         "detected_elements": elems,
         "decoded_qr_payloads": decoded_qrs,
-        "domain_intel": zb.get("domain_intel") or {},
+        "domain_intel": domain_intel,
         "payment_signals": pay_signals,
         "screenshot_path": zb.get("screenshot_path"),
         "screenshot_sha256": zb.get("screenshot_sha256"),
         "record_hash": record_hash,
+        "mobile_emulation": bool(zb.get("mobile_emulation")),
     }
+
+def collect_via_zone_b(conn, indicator_id: str, domain: str, original_url: str, mobile_emulation: bool = False) -> Dict[str, Any]:
+    zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=mobile_emulation)
+    return save_zone_b_evidence(conn, indicator_id, domain, original_url, zb)

@@ -96,12 +96,17 @@ CREATE TABLE risk_assessments (
     ai_website_type VARCHAR(128),
     ai_fraud_type VARCHAR(128),
     ai_confidence NUMERIC(4,3) DEFAULT 0.000,
+    agent_trace JSONB DEFAULT '[]'::jsonb,
     officer_verification_status VARCHAR(64) DEFAULT 'Pending',
     officer_final_category VARCHAR(128),
     officer_remarks TEXT,
     action_recommended VARCHAR(32) DEFAULT 'Verify',
     verified_by VARCHAR(128),
-    verified_at TIMESTAMPTZ
+    verified_at TIMESTAMPTZ,
+    nodal_approval_status VARCHAR(32) DEFAULT 'Pending',
+    nodal_approved_by VARCHAR(128),
+    nodal_approved_at TIMESTAMPTZ,
+    nodal_remarks TEXT
 );
 
 -- 7. Officer Feedback Engine (No Unverified Auto-Retraining)

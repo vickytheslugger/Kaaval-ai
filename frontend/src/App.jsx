@@ -26,6 +26,18 @@ const FRAUD_CATEGORIES = [
   "Benign/legitimate website",
 ];
 
+const ROLE_LABELS = {
+  analyst: "Analyst",
+  investigating_officer: "Investigating Officer",
+  nodal_officer: "Nodal Officer (DIG)",
+};
+
+const STATION_PRESETS = [
+  { username: "analyst_ccw", label: "Cyber Analyst (Ingest & Scan)", defaultPass: "kaaval-analyst-2026" },
+  { username: "io_chennai_01", label: "Investigating Officer (Verify & BNSS/BSA)", defaultPass: "kaaval-io-2026" },
+  { username: "dig_nodal_tn", label: "Nodal Officer DIG (Sec 79 Approval & Delete)", defaultPass: "kaaval-nodal-2026" },
+];
+
 function RiskBar({ label, pct, color }) {
   return (
     <div className="bar-wrap">
@@ -51,14 +63,28 @@ export default function App() {
   const [banner, setBanner] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // Auth / RBAC session state
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem("kaaval_auth_token") || "");
+  const [authUser, setAuthUser] = useState(() => {
+    try {
+      const raw = localStorage.getItem("kaaval_auth_user");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [loginUsername, setLoginUsername] = useState("io_chennai_01");
+  const [loginPassword, setLoginPassword] = useState("kaaval-io-2026");
+
   // Officer review form state
-  const [officerId, setOfficerId] = useState("SI_CyberCrime_Chennai_01");
+  const [officerId, setOfficerId] = useState(() => authUser?.officer_id || "SI_CyberCrime_Chennai_01");
   const [verifyStatus, setVerifyStatus] = useState("Confirmed");
   const [finalCat, setFinalCat] = useState("");
   const [actionRec, setActionRec] = useState("Notice");
   const [remarks, setRemarks] = useState("");
   const [confirmedFlags, setConfirmedFlags] = useState({});
   const [legalDocs, setLegalDocs] = useState(null);
+  const [nodalRemarks, setNodalRemarks] = useState("");
 
   // Upload state
   const [ncrpFile, setNcrpFile] = useState(null);
@@ -68,6 +94,57 @@ export default function App() {
   const [autoScanLetter, setAutoScanLetter] = useState(true);
   const [txnFile, setTxnFile] = useState(null);
   const [useLlm, setUseLlm] = useState(true);
+
+  const userRole = authUser?.role || null;
+  const canIngestScan = ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
+  const canVerifyDrafts = ["investigating_officer", "nodal_officer"].includes(userRole);
+  const isNodalOfficer = userRole === "nodal_officer";
+
+  function authHeaders(extra = {}) {
+    return authToken ? { ...extra, Authorization: `Bearer ${authToken}` } : { ...extra };
+  }
+
+  async function handleLogin(e) {
+    if (e) e.preventDefault();
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: loginUsername, password: loginPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner(`Auth Error: ${data.detail || "Invalid credentials"}`);
+        return;
+      }
+      localStorage.setItem("kaaval_auth_token", data.access_token);
+      localStorage.setItem("kaaval_auth_user", JSON.stringify(data.user));
+      setAuthToken(data.access_token);
+      setAuthUser(data.user);
+      setOfficerId(data.user.officer_id);
+      setBanner(`Signed in as ${data.user.display_name} (${ROLE_LABELS[data.user.role] || data.user.role}).`);
+    } catch (err) {
+      setBanner(`Login failed: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    if (authToken) {
+      try {
+        await fetch(`${API}/api/auth/logout`, { method: "POST", headers: authHeaders() });
+      } catch {
+        // Ignore network errors on logout
+      }
+    }
+    localStorage.removeItem("kaaval_auth_token");
+    localStorage.removeItem("kaaval_auth_user");
+    setAuthToken("");
+    setAuthUser(null);
+    setBanner("Signed out of station session.");
+  }
 
   async function loadCore() {
     try {
@@ -104,22 +181,23 @@ export default function App() {
       }
       const d = await res.json();
       setDetail(d);
+      setFinalCat(d.officer_final_category || d.ai_fraud_type || "");
+      setVerifyStatus(
+        d.officer_verification_status && d.officer_verification_status !== "Pending"
+          ? d.officer_verification_status
+          : "Confirmed"
+      );
+      setActionRec(d.action_recommended || "Notice");
+      setRemarks(d.officer_remarks || "");
+      setNodalRemarks(d.nodal_remarks || "");
+      const initFlags = {};
+      (d.website_red_flags || []).forEach((f) => {
+        initFlags[f.rule_id] = f.officer_confirmed !== false;
+      });
+      setConfirmedFlags(initFlags);
     } catch (e) {
       setBanner(`Failed to load assessment detail: ${e.message}`);
     }
-    setFinalCat(d.officer_final_category || d.ai_fraud_type || "");
-    setVerifyStatus(
-      d.officer_verification_status && d.officer_verification_status !== "Pending"
-        ? d.officer_verification_status
-        : "Confirmed"
-    );
-    setActionRec(d.action_recommended || "Notice");
-    setRemarks(d.officer_remarks || "");
-    const initFlags = {};
-    (d.website_red_flags || []).forEach((f) => {
-      initFlags[f.rule_id] = f.officer_confirmed !== false;
-    });
-    setConfirmedFlags(initFlags);
   }
 
   async function loadGraph() {
@@ -148,11 +226,18 @@ export default function App() {
 
   async function handleRunPipeline() {
     setBusy(true);
-    setBanner("Running Zone A -> Zone B sandboxed capture, SHA-256 verification & dual risk scoring...");
+    setBanner("Running LangGraph 4-agent workflow (Triage -> SandboxInvestigator -> Correlation -> LegalDrafting)...");
     try {
-      const res = await fetch(`${API}/api/pipeline/run`, { method: "POST" });
+      const res = await fetch(`${API}/api/pipeline/run`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
       const data = await res.json();
-      setBanner(`Pipeline complete: ${data.domains_evaluated} domains evaluated across Zone A & Zone B.`);
+      if (!res.ok) {
+        setBanner(`Access Denied (${res.status}): ${data.detail}`);
+        return;
+      }
+      setBanner(`LangGraph pipeline complete: ${data.domains_evaluated} domains evaluated across 4 agents.`);
       await loadCore();
       if (selectedId) await loadDetail(selectedId);
     } finally {
@@ -168,7 +253,7 @@ export default function App() {
     try {
       const res = await fetch(`${API}/api/assessments/${detail.id}/verify`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           officer_id: officerId,
           verification_status: verifyStatus,
@@ -180,6 +265,10 @@ export default function App() {
         }),
       });
       const data = await res.json();
+      if (!res.ok) {
+        setBanner(`Access Denied (${res.status}): ${data.detail}`);
+        return;
+      }
       setBanner(`Officer decision logged (${data.status}) -> ${data.final_category}`);
       await loadCore();
       await loadDetail(detail.id);
@@ -192,14 +281,46 @@ export default function App() {
     if (!detail) return;
     setBusy(true);
     try {
-      const res = await fetch(`${API}/api/assessments/${detail.id}/generate-legal`, { method: "POST" });
+      const res = await fetch(`${API}/api/assessments/${detail.id}/generate-legal`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Gate Blocked: ${data.detail}`);
+        setBanner(`Gate Blocked (${res.status}): ${data.detail}`);
       } else {
         setLegalDocs(data.generated_documents);
-        setBanner(`Statutory Legal Pack generated & signed for ${detail.domain}`);
+        setBanner(
+          data.generated_documents?.section_79_3b_notice
+            ? `Full Statutory Legal Pack generated for ${detail.domain}.`
+            : `BNSS & Sec 63 BSA drafts generated for ${detail.domain} (${data.section_79_3b_status}).`
+        );
       }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleNodalApproval(decision = "Approved") {
+    if (!detail) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/assessments/${detail.id}/approve-takedown`, {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ decision, remarks: nodalRemarks }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner(`Nodal Approval Blocked (${res.status}): ${data.detail}`);
+        return;
+      }
+      if (data.section_79_3b_notice) {
+        setLegalDocs((prev) => ({ ...(prev || {}), section_79_3b_notice: data.section_79_3b_notice }));
+      }
+      setBanner(`Nodal Officer (${data.nodal_approved_by}) ${data.status} Sec 79(3)(b) takedown for ${detail.domain}.`);
+      await loadCore();
+      await loadDetail(detail.id);
     } finally {
       setBusy(false);
     }
@@ -210,11 +331,11 @@ export default function App() {
     try {
       const res = await fetch(`${API}/api/rules`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ raw_yaml: rulesYaml, officer_id: officerId }),
       });
       const data = await res.json();
-      if (!res.ok) setBanner(`YAML Error: ${data.detail}`);
+      if (!res.ok) setBanner(`YAML Error (${res.status}): ${data.detail}`);
       else setBanner("config/rules.yaml saved & audit-logged! Click 'Run Zone B Pipeline' to re-score.");
     } finally {
       setBusy(false);
@@ -233,12 +354,13 @@ export default function App() {
     setBanner(`Deleting complaint ${ncrpId}...`);
     try {
       const safeId = String(ncrpId).split("/").map(encodeURIComponent).join("/");
-      const res = await fetch(`${API}/api/complaints/${safeId}?deleted_by=officer_ui`, {
+      const res = await fetch(`${API}/api/complaints/${safeId}`, {
         method: "DELETE",
+        headers: authHeaders(),
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Delete failed: ${data.detail || res.statusText}`);
+        setBanner(`Delete failed (${res.status}): ${data.detail || res.statusText}`);
       } else {
         setBanner(data.message || `Deleted complaint ${ncrpId}.`);
         setSelectedId(null);
@@ -259,10 +381,14 @@ export default function App() {
     try {
       const fd = new FormData();
       fd.append("file", fileObj);
-      const res = await fetch(`${API}${endpoint}`, { method: "POST", body: fd });
+      const res = await fetch(`${API}${endpoint}`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: fd,
+      });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Error (${label}): ${data.detail || JSON.stringify(data).slice(0, 180)}`);
+        setBanner(`Error (${label}, ${res.status}): ${data.detail || JSON.stringify(data).slice(0, 180)}`);
       } else {
         setBanner(data.message || `${label} ingested: ${JSON.stringify(data).slice(0, 180)}...`);
         await loadCore();
@@ -340,7 +466,12 @@ export default function App() {
         <div className="zone-pills">
           <span className="pill">Zone A: Offline Core</span>
           <span className="pill blue">Zone B: Sandboxed Playwright</span>
-          <button className="btn" disabled={busy} onClick={handleRunPipeline}>
+          <button
+            className="btn"
+            disabled={busy || !canIngestScan}
+            title={!canIngestScan ? "Sign in to run the LangGraph investigation pipeline" : "Run 4-agent LangGraph scan"}
+            onClick={handleRunPipeline}
+          >
             {busy ? "Running..." : "Run Zone B Pipeline"}
           </button>
           <a className="btn secondary" href={`${API}/api/download/report`} style={{ textDecoration: "none" }}>
@@ -348,6 +479,55 @@ export default function App() {
           </a>
         </div>
       </header>
+
+      <section className="auth-bar">
+        {authUser ? (
+          <>
+            <div className="auth-controls">
+              <span className={`role-pill ${authUser.role}`}>{ROLE_LABELS[authUser.role] || authUser.role}</span>
+              <strong>{authUser.display_name}</strong>
+              <span style={{ color: "#94a3b8" }}>ID: {authUser.officer_id}</span>
+              <span style={{ color: "#64748b" }}>• Permissions: {(authUser.permissions || []).join(", ")}</span>
+            </div>
+            <div className="auth-controls">
+              <button type="button" className="btn secondary" style={{ padding: "5px 10px", fontSize: 12 }} onClick={handleLogout}>
+                Sign Out / Switch Role
+              </button>
+            </div>
+          </>
+        ) : (
+          <form className="auth-controls" style={{ width: "100%", justifyContent: "space-between" }} onSubmit={handleLogin}>
+            <div className="auth-controls">
+              <strong style={{ color: "#fde047" }}>Station RBAC Sign-In Required for Actions:</strong>
+              <select
+                value={loginUsername}
+                onChange={(e) => {
+                  const preset = STATION_PRESETS.find((p) => p.username === e.target.value);
+                  setLoginUsername(e.target.value);
+                  if (preset) setLoginPassword(preset.defaultPass);
+                }}
+              >
+                {STATION_PRESETS.map((p) => (
+                  <option key={p.username} value={p.username}>{p.label}</option>
+                ))}
+              </select>
+              <input
+                type="password"
+                className="input"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                placeholder="Station passcode"
+              />
+              <button type="submit" className="btn success" disabled={busy} style={{ padding: "6px 12px", fontSize: 12 }}>
+                Sign In
+              </button>
+            </div>
+            <span style={{ color: "#94a3b8", fontSize: 11 }}>
+              Seeded roles: analyst_ccw | io_chennai_01 | dig_nodal_tn
+            </span>
+          </form>
+        )}
+      </section>
 
       {banner && <div className="alert-msg">{banner}</div>}
 
@@ -393,8 +573,8 @@ export default function App() {
                     <span className={`badge ${a.risk_level}`}>{a.risk_level}</span>
                     <button
                       type="button"
-                      title="Delete complaint"
-                      disabled={busy}
+                      title={isNodalOfficer ? "Delete complaint (Nodal Officer)" : "Delete restricted to Nodal Officer (DIG)"}
+                      disabled={busy || !isNodalOfficer}
                       onClick={(e) => handleDeleteComplaint(a.ncrp_complaint_id, e)}
                       style={{
                         background: "transparent",
@@ -403,11 +583,12 @@ export default function App() {
                         borderRadius: 6,
                         padding: "1px 6px",
                         fontSize: 11,
-                        cursor: "pointer",
+                        cursor: isNodalOfficer ? "pointer" : "not-allowed",
                         lineHeight: 1.4,
+                        opacity: isNodalOfficer ? 1 : 0.4,
                       }}
                     >
-                      ?
+                      ×
                     </button>
                   </div>
                 </div>
@@ -446,7 +627,8 @@ export default function App() {
                   <h3 style={{ margin: 0 }}>NCRP Complaint Narrative</h3>
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !isNodalOfficer}
+                    title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Delete complaint and linked evidence"}
                     onClick={() =>
                       handleDeleteComplaint(
                         detail.ncrp_complaint_id || assessments.find((x) => x.id === selectedId)?.ncrp_complaint_id
@@ -460,7 +642,8 @@ export default function App() {
                       padding: "5px 10px",
                       fontSize: 12,
                       fontWeight: 600,
-                      cursor: "pointer",
+                      cursor: isNodalOfficer ? "pointer" : "not-allowed",
+                      opacity: isNodalOfficer ? 1 : 0.45,
                     }}
                   >
                     Delete Complaint
@@ -513,6 +696,37 @@ export default function App() {
                   <div className="intel-cell"><div className="k">AI Fraud Type</div><div className="v">{detail.ai_fraud_type} ({Math.round((detail.ai_confidence || 0) * 100)}%)</div></div>
                   <div className="intel-cell"><div className="k">Final URL</div><div className="v">{detail.final_url || "Offline"}</div></div>
                 </div>
+
+                <h3>LangGraph 4-Agent Decision Trace</h3>
+                {Array.isArray(detail.agent_trace) && detail.agent_trace.length > 0 ? (
+                  <div className="trace-timeline">
+                    {detail.agent_trace.map((step, i) => (
+                      <div key={i} className={`trace-step ${step.status || "completed"}`}>
+                        <div className="row">
+                          <strong>Step {step.step ?? i + 1}: {step.agent}</strong>
+                          <span className={`badge ${step.status === "retried_mobile" ? "Medium" : step.status === "blocked" ? "Critical" : "verified"}`}>
+                            {step.status || "completed"}
+                          </span>
+                        </div>
+                        <div style={{ color: "#e2e8f0", marginTop: 4 }}>{step.decision}</div>
+                        {step.details && (
+                          <div className="trace-meta">
+                            {Object.entries(step.details)
+                              .filter(([, v]) => v !== null && v !== undefined && typeof v !== "object")
+                              .slice(0, 6)
+                              .map(([k, v]) => (
+                                <span key={k} className="trace-chip">{k}: {String(v)}</span>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: "#94a3b8", padding: "6px 0" }}>
+                    No LangGraph trace recorded for this pre-upgrade assessment. Run the LangGraph pipeline on a new domain to inspect the 4-agent trace.
+                  </div>
+                )}
 
                 <h3>Triggered Red Flags — Confirm / Reject per Indicator</h3>
                 <div className="flag-list">
@@ -569,30 +783,71 @@ export default function App() {
                 </div>
 
                 <div className="notice-links">
-                  <button className="btn success" disabled={busy} onClick={handleVerify}>
+                  <button
+                    className="btn success"
+                    disabled={busy || !canVerifyDrafts}
+                    title={!canVerifyDrafts ? "Requires Investigating Officer or Nodal Officer role" : "Save verification"}
+                    onClick={handleVerify}
+                  >
                     Save Officer Verification
                   </button>
                   <button
                     className="btn"
-                    disabled={busy || detail.officer_verification_status !== "Confirmed"}
+                    disabled={busy || !canVerifyDrafts || detail.officer_verification_status !== "Confirmed"}
                     onClick={handleGenerateLegal}
-                    title="Unlocked only after Officer confirms this assessment"
+                    title={!canVerifyDrafts ? "Requires Investigating Officer or Nodal Officer role" : "Unlocked only after Officer confirms this assessment"}
                   >
-                    Generate Statutory Legal Pack (Sec 79 + Sec 63 BSA + BNSS)
+                    Generate BNSS & Sec 63 BSA Drafts
                   </button>
+                </div>
+
+                <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: "#020617", border: "1px solid #1e293b" }}>
+                  <div className="row" style={{ marginBottom: 6 }}>
+                    <strong style={{ fontSize: 12, color: "#cbd5e1" }}>
+                      Nodal Officer (DIG) Sec 79(3)(b) Takedown Approval
+                    </strong>
+                    <span className={`badge ${detail.nodal_approval_status === "Approved" ? "verified" : "pending"}`}>
+                      {detail.nodal_approval_status || "Pending"}
+                      {detail.nodal_approved_by ? ` (${detail.nodal_approved_by})` : ""}
+                    </span>
+                  </div>
+                  <div className="auth-controls">
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      value={nodalRemarks}
+                      onChange={(e) => setNodalRemarks(e.target.value)}
+                      placeholder="Nodal Officer (DIG) takedown order remarks..."
+                    />
+                    <button
+                      type="button"
+                      className="btn success"
+                      disabled={busy || !isNodalOfficer || detail.officer_verification_status !== "Confirmed"}
+                      title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Approve final Sec 79(3)(b) takedown notice"}
+                      onClick={() => handleNodalApproval("Approved")}
+                    >
+                      Approve Sec 79(3)(b) Takedown
+                    </button>
+                  </div>
                 </div>
 
                 {legalDocs && (
                   <div className="notice-links" style={{ marginTop: 12 }}>
-                    <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_79_3b_notice.split("/").pop()}`}>
-                      Download Sec 79(3)(b) Notice (.docx)
-                    </a>
-                    <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_63_4c_bsa_certificate.split("/").pop()}`}>
-                      Download Sec 63(4)(c) BSA Part A & B (.docx)
-                    </a>
-                    <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.optional_bnss_freeze_draft.split("/").pop()}`}>
-                      Download BNSS Freeze Draft (.docx)
-                    </a>
+                    {legalDocs.section_79_3b_notice && (
+                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_79_3b_notice.split("/").pop()}`}>
+                        Download Sec 79(3)(b) Notice (.docx)
+                      </a>
+                    )}
+                    {legalDocs.section_63_4c_bsa_certificate && (
+                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_63_4c_bsa_certificate.split("/").pop()}`}>
+                        Download Sec 63(4)(c) BSA Part A & B (.docx)
+                      </a>
+                    )}
+                    {legalDocs.optional_bnss_freeze_draft && (
+                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.optional_bnss_freeze_draft.split("/").pop()}`}>
+                        Download BNSS Freeze Draft (.docx)
+                      </a>
+                    )}
                   </div>
                 )}
               </>
@@ -639,7 +894,14 @@ export default function App() {
                 Edit red-flag weights or thresholds live without writing code. Every change is audit-logged in PostgreSQL.
               </span>
             </div>
-            <button className="btn success" disabled={busy} onClick={handleSaveRules}>Save & Audit-Log YAML</button>
+            <button
+              className="btn success"
+              disabled={busy || !isNodalOfficer}
+              title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Save rules.yaml"}
+              onClick={handleSaveRules}
+            >
+              Save & Audit-Log YAML
+            </button>
           </div>
           <textarea className="yaml" value={rulesYaml} onChange={(e) => setRulesYaml(e.target.value)} />
         </div>
@@ -680,12 +942,13 @@ export default function App() {
             </label>
             <label style={{ display: "flex", gap: 8, marginTop: 6, fontSize: 13 }}>
               <input type="checkbox" checked={autoScanLetter} onChange={(e) => setAutoScanLetter(e.target.checked)} />
-              Auto-run live Zone B scan immediately on upload (incremental ? zero duplicates)
+              Auto-run live Zone B scan immediately on upload (incremental — zero duplicates)
             </label>
             <button
               className="btn"
               style={{ marginTop: 12 }}
-              disabled={busy || (!letterFile && !letterText.trim())}
+              disabled={busy || !canIngestScan || (!letterFile && !letterText.trim())}
+              title={!canIngestScan ? "Sign in to ingest complaint letters" : "Ingest & investigate"}
               onClick={() => {
                 const payloadFile =
                   letterFile ||
@@ -717,7 +980,8 @@ export default function App() {
             <button
               className="btn"
               style={{ marginTop: 12 }}
-              disabled={busy || !ncrpFile}
+              disabled={busy || !canIngestScan || !ncrpFile}
+              title={!canIngestScan ? "Sign in to ingest NCRP files" : "Ingest NCRP file"}
               onClick={() => handleUpload(`/api/ingest/ncrp?use_llm=${useLlm}`, ncrpFile, "NCRP Complaints")}
             >
               Ingest NCRP File
@@ -733,7 +997,8 @@ export default function App() {
             <button
               className="btn"
               style={{ marginTop: 12 }}
-              disabled={busy || !txnFile}
+              disabled={busy || !canIngestScan || !txnFile}
+              title={!canIngestScan ? "Sign in to ingest transaction logs" : "Ingest transaction log"}
               onClick={() => handleUpload("/api/ingest/transactions", txnFile, "UPI Transaction Log")}
             >
               Ingest Transaction Log
