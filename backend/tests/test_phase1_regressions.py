@@ -139,6 +139,44 @@ class TestPhase1BugRegressions(unittest.TestCase):
         self.assertIn("social_handle:telegram:@vip_task_club", node_ids)
         self.assertTrue(any(c["is_syndicate"] for c in ring["syndicate_clusters"]))
 
+    def test_extraction_obfuscated_spaced_phones_ifsc_crypto_labeled_handles_and_multi_indicator_sentence(self) -> None:
+        sentence = (
+            "Bro visit www[.]site(dot)top, call 98401 23456 or +91 98402-12345, "
+            "pay to scammer@okaxis / A/c 123456789012 IFSC SBIN0001234 or USDT "
+            "TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE / BTC 1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa "
+            "/ ETH 0x742d35Cc6634C0532925a3b844Bc454e4438f44e, message Telegram @task_admin01, "
+            "Instagram @vip_offers, X @helpdesk_tn and mail help@scam-desk.org."
+        )
+        items = extractor.extract_indicators(sentence, use_llm=False)
+        by_type = {}
+        for item in items:
+            by_type.setdefault(item["indicator_type"], set()).add(item["normalized_value"])
+
+        self.assertIn("site.top", by_type.get("domain", set()))
+        self.assertIn("https://www.site.top", by_type.get("url", set()))
+        self.assertIn("+919840123456", by_type.get("phone", set()))
+        self.assertIn("+919840212345", by_type.get("phone", set()))
+        self.assertIn("scammer@okaxis", by_type.get("upi_id", set()))
+        self.assertIn("ACC_123456789012", by_type.get("bank_acc", set()))
+        self.assertIn("SBIN0001234", by_type.get("ifsc", set()))
+        self.assertIn("TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE", by_type.get("crypto_wallet", set()))
+        self.assertIn("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", by_type.get("crypto_wallet", set()))
+        self.assertIn("0x742d35cc6634c0532925a3b844bc454e4438f44e", by_type.get("crypto_wallet", set()))
+        self.assertIn("telegram:@task_admin01", by_type.get("social_handle", set()))
+        self.assertIn("instagram:@vip_offers", by_type.get("social_handle", set()))
+        self.assertIn("x:@helpdesk_tn", by_type.get("social_handle", set()))
+        self.assertIn("help@scam-desk.org", by_type.get("email", set()))
+
+        # Bare obfuscated domain without www. and bech32 BTC + lowercase IFSC context
+        extra = "Try scam-portal(dot)xyz, IFSC: hdfc0001234 and bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+        extra_items = extractor.extract_indicators(extra, use_llm=False)
+        extra_map = {}
+        for item in extra_items:
+            extra_map.setdefault(item["indicator_type"], set()).add(item["normalized_value"])
+        self.assertIn("scam-portal.xyz", extra_map.get("domain", set()))
+        self.assertIn("HDFC0001234", extra_map.get("ifsc", set()))
+        self.assertIn("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", extra_map.get("crypto_wallet", set()))
+
 
 if __name__ == "__main__":
     unittest.main()

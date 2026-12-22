@@ -424,7 +424,7 @@ def list_complaints(
                        COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', 'EN/TA/Tanglish') AS language_tag,
                        COUNT(DISTINCT i.id) AS indicator_count,
                        COUNT(DISTINCT CASE WHEN i.indicator_type = 'domain' THEN i.normalized_value END) AS domain_count,
-                       COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc') THEN i.normalized_value END) AS payment_indicator_count,
+                       COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc', 'crypto_wallet') THEN i.normalized_value END) AS payment_indicator_count,
                        COALESCE(ARRAY_AGG(DISTINCT i.normalized_value) FILTER (WHERE i.indicator_type = 'domain'), '{}') AS domains,
                        (
                            SELECT r2.id::text

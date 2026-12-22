@@ -107,6 +107,8 @@ export function ComplaintsAndIndicatorsTab({
               <option value="upi_id">UPI ID</option>
               <option value="bank_acc">Bank Account</option>
               <option value="ifsc">IFSC</option>
+              <option value="crypto_wallet">Crypto Wallet</option>
+              <option value="social_handle">Social Handle / Profile</option>
               <option value="phone">Phone</option>
               <option value="email">Email</option>
             </select>
