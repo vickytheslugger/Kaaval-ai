@@ -1363,6 +1363,179 @@ def acknowledge_monitoring_alert(alert_id: str, actor_id: str) -> Optional[Dict[
         conn.close()
 
 
+def get_domain_operational_statuses(conn, domains: List[str]) -> Dict[str, Dict[str, Any]]:
+    """
+    Derive 'Under Monitoring' and 'Previously Actioned' lifecycle statuses for normalized domains
+    directly from PostgreSQL state (`domain_monitor_config`, `domain_monitor_snapshots`,
+    `risk_assessments`, and `audit_log`).
+    """
+    norm_domains = sorted({_apex_host(d) for d in (domains or []) if _apex_host(d)})
+    if not norm_domains:
+        return {}
+
+    global_enabled = MONITOR_ENABLED
+    per_domain_enabled: Dict[str, bool] = {}
+    snap_info: Dict[str, Dict[str, Any]] = {}
+    action_info: Dict[str, Dict[str, Any]] = {}
+
+    try:
+        with conn.cursor() as cur:
+            dom_keys = [f"domain:{d}" for d in norm_domains]
+            cur.execute(
+                """
+                SELECT config_key, enabled
+                FROM domain_monitor_config
+                WHERE config_key = 'global' OR config_key = ANY(%s)
+                """,
+                (dom_keys,),
+            )
+            for row in cur.fetchall() or []:
+                ck = str(row.get("config_key") or "")
+                if ck == "global":
+                    global_enabled = bool(row.get("enabled"))
+                elif ck.startswith("domain:"):
+                    per_domain_enabled[ck.removeprefix("domain:")] = bool(row.get("enabled"))
+
+            cur.execute(
+                """
+                SELECT LOWER(domain) AS domain,
+                       COUNT(*) AS snap_count,
+                       MAX(checked_at) AS last_checked_at,
+                       MAX(CASE WHEN alert_type = 'TAKEDOWN' THEN 1 ELSE 0 END) AS has_takedown
+                FROM domain_monitor_snapshots
+                WHERE LOWER(domain) = ANY(%s)
+                GROUP BY LOWER(domain)
+                """,
+                (norm_domains,),
+            )
+            for row in cur.fetchall() or []:
+                d = str(row.get("domain") or "").lower()
+                if d:
+                    snap_info[d] = {
+                        "snap_count": int(row.get("snap_count") or 0),
+                        "last_checked_at": row.get("last_checked_at"),
+                        "has_takedown": bool(row.get("has_takedown")),
+                        "latest_alert_type": row.get("alert_type"),
+                    }
+
+            cur.execute(
+                """
+                SELECT DISTINCT ON (LOWER(domain))
+                       LOWER(domain) AS domain,
+                       alert_type,
+                       checked_at
+                FROM domain_monitor_snapshots
+                WHERE LOWER(domain) = ANY(%s)
+                ORDER BY LOWER(domain), checked_at DESC
+                """,
+                (norm_domains,),
+            )
+            for row in cur.fetchall() or []:
+                d = str(row.get("domain") or "").lower()
+                if d:
+                    entry = snap_info.setdefault(d, {"snap_count": 1, "has_takedown": False})
+                    entry["latest_alert_type"] = row.get("alert_type")
+                    entry["last_checked_at"] = entry.get("last_checked_at") or row.get("checked_at")
+
+            cur.execute(
+                """
+                SELECT LOWER(i.normalized_value) AS domain,
+                       COUNT(*) FILTER (
+                           WHERE r.nodal_approval_status = 'Approved'
+                              OR (
+                                  r.officer_verification_status IN ('Confirmed', 'Modified')
+                                  AND COALESCE(r.action_recommended, '') IN ('Block', 'Freeze', 'Takedown', 'Notice')
+                              )
+                       ) AS prior_action_count,
+                       COUNT(*) FILTER (
+                           WHERE r.nodal_approval_status = 'Approved'
+                       ) AS nodal_approved_count,
+                       COUNT(*) FILTER (
+                           WHERE COALESCE(r.action_recommended, '') = 'Monitor'
+                             AND COALESCE(r.officer_verification_status, '') NOT IN ('Rejected', 'Benign/False Positive')
+                       ) AS monitor_rec_count,
+                       COUNT(*) FILTER (
+                           WHERE EXISTS (
+                               SELECT 1 FROM audit_log al
+                               WHERE al.entity_type = 'risk_assessment'
+                                 AND al.entity_id = r.id
+                                 AND al.action IN ('LEGAL_DOCS_GENERATED', 'NODAL_TAKEDOWN_APPROVAL')
+                                 AND (
+                                     al.action != 'NODAL_TAKEDOWN_APPROVAL'
+                                     OR COALESCE(al.details->>'decision', '') = 'Approved'
+                                 )
+                           )
+                       ) AS legal_audit_count
+                FROM risk_assessments r
+                JOIN indicators i ON i.id = r.indicator_id
+                WHERE i.indicator_type = 'domain'
+                  AND LOWER(i.normalized_value) = ANY(%s)
+                GROUP BY LOWER(i.normalized_value)
+                """,
+                (norm_domains,),
+            )
+            for row in cur.fetchall() or []:
+                d = str(row.get("domain") or "").lower()
+                if d:
+                    action_info[d] = {
+                        "prior_action_count": int(row.get("prior_action_count") or 0),
+                        "nodal_approved_count": int(row.get("nodal_approved_count") or 0),
+                        "monitor_rec_count": int(row.get("monitor_rec_count") or 0),
+                        "legal_audit_count": int(row.get("legal_audit_count") or 0),
+                    }
+    except Exception as exc:
+        logger.debug("Operational status query skipped/partial: %s", exc)
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for d in norm_domains:
+        sn = snap_info.get(d, {})
+        ac = action_info.get(d, {})
+        snap_count = int(sn.get("snap_count") or 0)
+        latest_alert = sn.get("latest_alert_type")
+        has_takedown = bool(sn.get("has_takedown"))
+
+        dom_enabled = per_domain_enabled[d] if d in per_domain_enabled else global_enabled
+        explicit_dom_enabled = bool(d in per_domain_enabled and per_domain_enabled[d])
+        has_monitor_rec = int(ac.get("monitor_rec_count") or 0) > 0
+        under_monitoring = bool(
+            dom_enabled
+            and (
+                (snap_count > 0 and latest_alert != "TAKEDOWN")
+                or explicit_dom_enabled
+                or has_monitor_rec
+            )
+        )
+
+        prior_actions = (
+            int(ac.get("prior_action_count") or 0)
+            + int(ac.get("legal_audit_count") or 0)
+            + (1 if has_takedown else 0)
+        )
+        previously_actioned = prior_actions > 0
+
+        statuses: List[str] = []
+        if under_monitoring:
+            statuses.append("Under Monitoring")
+        if previously_actioned:
+            statuses.append("Previously Actioned")
+
+        last_chk = sn.get("last_checked_at")
+        if last_chk and hasattr(last_chk, "isoformat"):
+            last_chk = last_chk.isoformat()
+
+        results[d] = {
+            "under_monitoring": under_monitoring,
+            "previously_actioned": previously_actioned,
+            "operational_statuses": statuses,
+            "monitor_snapshot_count": snap_count,
+            "latest_monitor_alert_type": latest_alert,
+            "latest_monitor_checked_at": last_chk,
+            "prior_action_count": prior_actions,
+            "nodal_approved_count": int(ac.get("nodal_approved_count") or 0),
+        }
+    return results
+
+
 async def monitor_scheduler_loop(stop_event: asyncio.Event) -> None:
     """Periodic asyncio worker reading DB config dynamically and running scheduled checks at configured intervals."""
     global _CONFIG_WAKEUP_EVENT

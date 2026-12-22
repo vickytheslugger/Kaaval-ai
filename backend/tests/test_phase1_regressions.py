@@ -1,8 +1,14 @@
 import importlib
 import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
 
 from backend.app.agents import correlator, extractor, platforms
+from backend.app.auth import get_current_user
 from backend.app.graph.fraud_ring import build_fraud_ring_graph
+from backend.app.monitoring.domain_monitor import get_domain_operational_statuses
 from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules
 
 
@@ -176,6 +182,310 @@ class TestPhase1BugRegressions(unittest.TestCase):
         self.assertIn("scam-portal.xyz", extra_map.get("domain", set()))
         self.assertIn("HDFC0001234", extra_map.get("ifsc", set()))
         self.assertIn("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", extra_map.get("crypto_wallet", set()))
+
+    def test_under_monitoring_and_previously_actioned_statuses_backed_by_db_and_exposed_in_api(self) -> None:
+        now = datetime.now(timezone.utc)
+
+        class FakeOpCursor:
+            def __init__(self, state):
+                self.state = state
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                s = " ".join(str(sql).split())
+                params = params or ()
+                self._one = None
+                self._all = []
+
+                if "FROM domain_monitor_config" in s:
+                    rows = [{"config_key": "global", "enabled": self.state["global_enabled"]}]
+                    for dom_key, en in self.state["domain_configs"].items():
+                        rows.append({"config_key": f"domain:{dom_key}", "enabled": en})
+                    self._all = rows
+                elif "COUNT(*) AS snap_count" in s and "FROM domain_monitor_snapshots" in s:
+                    doms = set(params[0] or [])
+                    rows = []
+                    for d in doms:
+                        snaps = [sn for sn in self.state["snapshots"] if sn["domain"] == d]
+                        if snaps:
+                            rows.append({
+                                "domain": d,
+                                "snap_count": len(snaps),
+                                "last_checked_at": max(sn["checked_at"] for sn in snaps),
+                                "has_takedown": 1 if any(sn["alert_type"] == "TAKEDOWN" for sn in snaps) else 0,
+                            })
+                    self._all = rows
+                elif "SELECT DISTINCT ON (LOWER(domain)) LOWER(domain) AS domain, alert_type, checked_at FROM domain_monitor_snapshots" in s:
+                    doms = set(params[0] or [])
+                    rows = []
+                    for d in doms:
+                        snaps = sorted([sn for sn in self.state["snapshots"] if sn["domain"] == d], key=lambda x: x["checked_at"], reverse=True)
+                        if snaps:
+                            rows.append({"domain": d, "alert_type": snaps[0]["alert_type"], "checked_at": snaps[0]["checked_at"]})
+                    self._all = rows
+                elif "AS prior_action_count" in s and "FROM risk_assessments r" in s:
+                    doms = set(params[0] or [])
+                    rows = []
+                    for d in doms:
+                        ras = [r for r in self.state["assessments"] if r["domain"] == d]
+                        if ras:
+                            prior_cnt = sum(
+                                1 for r in ras
+                                if r.get("nodal_approval_status") == "Approved"
+                                or (
+                                    r.get("officer_verification_status") in ("Confirmed", "Modified")
+                                    and r.get("action_recommended") in ("Block", "Freeze", "Takedown", "Notice")
+                                )
+                            )
+                            nodal_cnt = sum(1 for r in ras if r.get("nodal_approval_status") == "Approved")
+                            mon_cnt = sum(
+                                1 for r in ras
+                                if r.get("action_recommended") == "Monitor"
+                                and r.get("officer_verification_status") not in ("Rejected", "Benign/False Positive")
+                            )
+                            audit_cnt = sum(1 for r in ras if r.get("legal_audit_logged"))
+                            rows.append({
+                                "domain": d,
+                                "prior_action_count": prior_cnt,
+                                "nodal_approved_count": nodal_cnt,
+                                "monitor_rec_count": mon_cnt,
+                                "legal_audit_count": audit_cnt,
+                            })
+                    self._all = rows
+                elif "SELECT * FROM ( SELECT DISTINCT ON (i.normalized_value)" in s:
+                    self._all = [dict(r) for r in self.state["assessment_rows"]]
+                elif "WHERE r.id = %s" in s:
+                    aid = str(params[0])
+                    self._one = next((dict(r) for r in self.state["assessment_rows"] if str(r["id"]) == aid), None)
+                elif "FROM complaints c LEFT JOIN indicators i ON i.complaint_id = c.id" in s:
+                    self._all = [
+                        {
+                            "id": "comp-1",
+                            "ncrp_complaint_id": "NCRP-M1",
+                            "raw_narrative": "Visit monitored-scam.top",
+                            "source_file": "batch.csv",
+                            "ingested_at": now,
+                            "language_tag": "English",
+                            "indicator_count": 1,
+                            "domain_count": 1,
+                            "payment_indicator_count": 0,
+                            "domains": ["monitored-scam.top"],
+                            "primary_assessment_id": "ra-1",
+                            "primary_risk_level": "Medium",
+                            "primary_verification_status": "Pending",
+                        },
+                        {
+                            "id": "comp-2",
+                            "ncrp_complaint_id": "NCRP-A1",
+                            "raw_narrative": "Visit actioned-fraud.xyz",
+                            "source_file": "batch.csv",
+                            "ingested_at": now,
+                            "language_tag": "English",
+                            "indicator_count": 1,
+                            "domain_count": 1,
+                            "payment_indicator_count": 0,
+                            "domains": ["actioned-fraud.xyz"],
+                            "primary_assessment_id": "ra-2",
+                            "primary_risk_level": "Critical",
+                            "primary_verification_status": "Confirmed",
+                        },
+                    ]
+                elif "SELECT c.ncrp_complaint_id, i.indicator_type, i.normalized_value, i.correlation_status, i.first_seen FROM indicators i" in s:
+                    self._all = [
+                        {"ncrp_complaint_id": "NCRP-M1", "indicator_type": "domain", "normalized_value": "monitored-scam.top", "correlation_status": "New", "first_seen": now},
+                        {"ncrp_complaint_id": "NCRP-A1", "indicator_type": "domain", "normalized_value": "actioned-fraud.xyz", "correlation_status": "Previously Reported", "first_seen": now},
+                    ]
+                elif "SELECT DISTINCT LOWER(domain) AS domain FROM domain_monitor_snapshots" in s:
+                    self._all = [{"domain": sn["domain"]} for sn in self.state["snapshots"]]
+                elif "SELECT DISTINCT LOWER(i.normalized_value) AS domain FROM risk_assessments r" in s:
+                    self._all = [{"domain": r["domain"]} for r in self.state["assessments"]]
+                elif "COUNT(*) AS cnt" in s:
+                    self._one = {"cnt": 2}
+                elif "COUNT(*) AS hit_count FROM indicators" in s:
+                    self._one = {"hit_count": 0}
+                elif "FROM blacklist_entries" in s or "FROM indicators" in s:
+                    self._all = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class FakeOpConn:
+            def __init__(self, state):
+                self.state = state
+
+            def cursor(self):
+                return FakeOpCursor(self.state)
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        state = {
+            "global_enabled": True,
+            "domain_configs": {},
+            "snapshots": [
+                {"domain": "monitored-scam.top", "alert_type": "STABLE", "checked_at": now},
+            ],
+            "assessments": [
+                {
+                    "domain": "actioned-fraud.xyz",
+                    "nodal_approval_status": "Approved",
+                    "officer_verification_status": "Confirmed",
+                    "action_recommended": "Block",
+                    "legal_audit_logged": True,
+                }
+            ],
+            "assessment_rows": [
+                {
+                    "id": "ra-1",
+                    "ncrp_complaint_id": "NCRP-M1",
+                    "domain": "monitored-scam.top",
+                    "correlation_status": "New",
+                    "website_risk_pct": 45.0,
+                    "payment_risk_pct": 10.0,
+                    "risk_level": "Medium",
+                    "ai_website_type": "Suspicious website - category undetermined",
+                    "ai_fraud_type": "Suspicious website - category undetermined",
+                    "ai_confidence": 0.65,
+                    "officer_verification_status": "Pending",
+                    "officer_final_category": None,
+                    "verified_by": None,
+                    "verified_at": None,
+                    "nodal_approval_status": "Pending",
+                    "nodal_approved_by": None,
+                    "nodal_approved_at": None,
+                    "action_recommended": "Verify",
+                    "agent_trace": [],
+                    "http_status": 200,
+                    "capture_failure_reason": None,
+                    "record_hash": "hash1",
+                    "captured_at": now,
+                    "site_online": True,
+                    "screenshot_path": None,
+                    "complaint_uuid": "comp-1",
+                },
+                {
+                    "id": "ra-2",
+                    "ncrp_complaint_id": "NCRP-A1",
+                    "domain": "actioned-fraud.xyz",
+                    "correlation_status": "Previously Reported",
+                    "website_risk_pct": 92.0,
+                    "payment_risk_pct": 85.0,
+                    "risk_level": "Critical",
+                    "ai_website_type": "Phishing website",
+                    "ai_fraud_type": "Phishing website",
+                    "ai_confidence": 0.94,
+                    "officer_verification_status": "Confirmed",
+                    "officer_final_category": "Phishing website",
+                    "verified_by": "Analyst_1",
+                    "verified_at": now,
+                    "nodal_approval_status": "Approved",
+                    "nodal_approved_by": "DIG_TN",
+                    "nodal_approved_at": now,
+                    "action_recommended": "Block",
+                    "agent_trace": [],
+                    "http_status": 200,
+                    "capture_failure_reason": None,
+                    "record_hash": "hash2",
+                    "captured_at": now,
+                    "site_online": True,
+                    "screenshot_path": None,
+                    "complaint_uuid": "comp-2",
+                },
+            ],
+        }
+        conn = FakeOpConn(state)
+
+        # Direct DB helper derives both statuses accurately from database rows
+        op = get_domain_operational_statuses(conn, ["monitored-scam.top", "actioned-fraud.xyz", "fresh-unseen.example"])
+        self.assertTrue(op["monitored-scam.top"]["under_monitoring"])
+        self.assertFalse(op["monitored-scam.top"]["previously_actioned"])
+        self.assertEqual(op["monitored-scam.top"]["operational_statuses"], ["Under Monitoring"])
+
+        self.assertFalse(op["actioned-fraud.xyz"]["under_monitoring"])
+        self.assertTrue(op["actioned-fraud.xyz"]["previously_actioned"])
+        self.assertEqual(op["actioned-fraud.xyz"]["operational_statuses"], ["Previously Actioned"])
+
+        self.assertFalse(op["fresh-unseen.example"]["under_monitoring"])
+        self.assertFalse(op["fresh-unseen.example"]["previously_actioned"])
+        self.assertEqual(op["fresh-unseen.example"]["operational_statuses"], [])
+
+        # Correlator reflects DB state when the same domains arrive in future complaints
+        corr_mon = correlator.correlate_indicator(conn, "domain", "monitored-scam.top")
+        self.assertTrue(corr_mon["under_monitoring"])
+        self.assertEqual(corr_mon["correlation_status"], "Under Monitoring")
+
+        corr_act = correlator.correlate_indicator(conn, "domain", "actioned-fraud.xyz")
+        self.assertTrue(corr_act["previously_actioned"])
+        self.assertEqual(corr_act["correlation_status"], "Previously Actioned")
+
+        # Disabling monitoring in DB dynamically turns off 'Under Monitoring'
+        state["domain_configs"]["monitored-scam.top"] = False
+        op_disabled = get_domain_operational_statuses(conn, ["monitored-scam.top"])
+        self.assertFalse(op_disabled["monitored-scam.top"]["under_monitoring"])
+        state["domain_configs"].clear()
+
+        # API endpoints return the DB-backed statuses cleanly
+        main_mod = importlib.import_module("backend.app.main")
+        fake_user = {
+            "sub": "analyst_ccw",
+            "officer_id": "Analyst_CCW_TN01",
+            "role": "analyst",
+            "permissions": [
+                "investigations:read",
+                "complaints:read",
+                "evidence:read",
+                "monitoring:read",
+            ],
+        }
+        main_mod.app.dependency_overrides[get_current_user] = lambda: fake_user
+        try:
+            with patch.object(main_mod, "get_db_conn", return_value=conn):
+                client = TestClient(main_mod.app)
+
+                a_res = client.get("/api/assessments")
+                self.assertEqual(a_res.status_code, 200)
+                a_by_dom = {row["domain"]: row for row in a_res.json()}
+                self.assertTrue(a_by_dom["monitored-scam.top"]["under_monitoring"])
+                self.assertIn("Under Monitoring", a_by_dom["monitored-scam.top"]["operational_statuses"])
+                self.assertTrue(a_by_dom["actioned-fraud.xyz"]["previously_actioned"])
+                self.assertIn("Previously Actioned", a_by_dom["actioned-fraud.xyz"]["operational_statuses"])
+
+                d_res = client.get("/api/assessments/ra-2")
+                self.assertEqual(d_res.status_code, 200)
+                self.assertTrue(d_res.json()["previously_actioned"])
+                self.assertEqual(d_res.json()["operational_statuses"], ["Previously Actioned"])
+
+                c_res = client.get("/api/complaints")
+                self.assertEqual(c_res.status_code, 200)
+                c_by_id = {row["ncrp_complaint_id"]: row for row in c_res.json()}
+                self.assertTrue(c_by_id["NCRP-M1"]["under_monitoring"])
+                self.assertTrue(c_by_id["NCRP-A1"]["previously_actioned"])
+
+                i_res = client.get("/api/indicators")
+                self.assertEqual(i_res.status_code, 200)
+                i_by_val = {row["normalized_value"]: row for row in i_res.json()}
+                self.assertTrue(i_by_val["monitored-scam.top"]["under_monitoring"])
+                self.assertTrue(i_by_val["actioned-fraud.xyz"]["previously_actioned"])
+
+                s_res = client.get("/api/dashboard/stats")
+                self.assertEqual(s_res.status_code, 200)
+                self.assertEqual(s_res.json()["under_monitoring_domains"], 1)
+                self.assertEqual(s_res.json()["previously_actioned_domains"], 1)
+        finally:
+            main_mod.app.dependency_overrides.clear()
 
 
 if __name__ == "__main__":

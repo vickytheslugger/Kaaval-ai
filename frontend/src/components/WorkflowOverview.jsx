@@ -77,7 +77,7 @@ export function KpiDashboard({ stats, loading }) {
   const cards = [
     { label: "Complaints Processed", val: stats.total_complaints ?? 0, sub: "NCRP & station letters", tone: "" },
     { label: "Extracted Indicators", val: stats.extracted_indicators ?? 0, sub: "URLs, VPAs, phones, banks", tone: "cyan" },
-    { label: "Unique Domains", val: stats.unique_domains ?? 0, sub: `${stats.domains_assessed ?? 0} risk assessments`, tone: "" },
+    { label: "Unique Domains", val: stats.unique_domains ?? 0, sub: `${stats.domains_assessed ?? 0} assessed • ${stats.under_monitoring_domains ?? 0} monitored • ${stats.previously_actioned_domains ?? 0} actioned`, tone: "" },
     { label: "Previously Reported", val: stats.previously_reported_domains ?? 0, sub: "Repeat / correlated domains", tone: "amber" },
     { label: "Blacklisted Indicators", val: stats.blacklisted_indicators ?? 0, sub: "Threat-feed entries stored", tone: "crit" },
     { label: "High / Critical Sites", val: stats.critical_high_risk ?? 0, sub: "Priority patrolling queue", tone: "crit" },

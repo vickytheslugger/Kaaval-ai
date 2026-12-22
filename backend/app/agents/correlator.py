@@ -7,6 +7,7 @@ from rapidfuzz.distance import Levenshtein
 
 from backend.app.agents.platforms import is_social_platform_domain
 from backend.app.intelligence.threat_intel import lookup_threat_intelligence
+from backend.app.monitoring.domain_monitor import get_domain_operational_statuses
 
 PROTECTED_BRANDS = [
     "onlinesbi.sbi",
@@ -418,6 +419,15 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
         "is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None
     }
 
+    op_state: Dict[str, Any] = {}
+    if indicator_type == "domain" and not threat.get("is_whitelisted"):
+        norm_key = normalized_value.strip().lower().removeprefix("www.")
+        op_state = get_domain_operational_statuses(conn, [norm_key]).get(norm_key, {})
+        if op_state.get("previously_actioned") and correlation_status in ("New", "Previously Reported"):
+            correlation_status = "Previously Actioned"
+        elif op_state.get("under_monitoring") and correlation_status == "New":
+            correlation_status = "Under Monitoring"
+
     return {
         "correlation_status": correlation_status,
         "blacklist_status": blacklist_status,
@@ -428,4 +438,7 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
         "related_complaints": related_complaints,
         "similar_urls": similar_urls,
         "lookalike": lookalike_info,
+        "under_monitoring": bool(op_state.get("under_monitoring")),
+        "previously_actioned": bool(op_state.get("previously_actioned")),
+        "operational_statuses": list(op_state.get("operational_statuses") or []),
     }

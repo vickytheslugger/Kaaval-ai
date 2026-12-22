@@ -131,6 +131,16 @@ export function CaseDetailPanel({
           <span className={`badge ${badgeClass(detail.nodal_approval_status || "Pending")}`}>
             Nodal: {detail.nodal_approval_status || "Pending"}
           </span>
+          {detail.under_monitoring && (
+            <span className="badge UNDER_MONITORING">
+              Under Monitoring{detail.monitor_snapshot_count ? ` (${detail.monitor_snapshot_count})` : ""}
+            </span>
+          )}
+          {detail.previously_actioned && (
+            <span className="badge PREVIOUSLY_ACTIONED">
+              Previously Actioned{detail.prior_action_count ? ` (${detail.prior_action_count})` : ""}
+            </span>
+          )}
         </div>
       </div>
 

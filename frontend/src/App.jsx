@@ -83,6 +83,7 @@ export default function App() {
   const [riskFilter, setRiskFilter] = useState("ALL");
   const [verifyFilter, setVerifyFilter] = useState("ALL");
   const [onlineFilter, setOnlineFilter] = useState("ALL");
+  const [lifecycleFilter, setLifecycleFilter] = useState("ALL");
   const [sortBy, setSortBy] = useState("web_risk_desc");
 
   // Graph & Cluster state
@@ -419,6 +420,8 @@ export default function App() {
       if (verifyFilter !== "ALL" && (a.officer_verification_status || "Pending") !== verifyFilter) return false;
       if (onlineFilter === "ONLINE" && !a.site_online) return false;
       if (onlineFilter === "OFFLINE" && a.site_online) return false;
+      if (lifecycleFilter === "UNDER_MONITORING" && !a.under_monitoring) return false;
+      if (lifecycleFilter === "PREVIOUSLY_ACTIONED" && !a.previously_actioned) return false;
       if (!q) return true;
       return (
         String(a.domain || "").toLowerCase().includes(q) ||
@@ -433,7 +436,7 @@ export default function App() {
       if (sortBy === "captured_desc") return new Date(b.captured_at || 0) - new Date(a.captured_at || 0);
       return (b.website_risk_pct || 0) - (a.website_risk_pct || 0);
     });
-  }, [assessments, queueSearch, riskFilter, verifyFilter, onlineFilter, sortBy]);
+  }, [assessments, queueSearch, riskFilter, verifyFilter, onlineFilter, lifecycleFilter, sortBy]);
 
   async function handleRunPipeline() {
     setBusy(true);
@@ -1102,7 +1105,7 @@ export default function App() {
               <div className="card">
                 <div className="row" style={{ marginBottom: 8 }}>
                   <h2 style={{ margin: 0 }}>Patrolling Queue ({filteredQueue.length} / {assessments.length})</h2>
-                  {(queueSearch || riskFilter !== "ALL" || verifyFilter !== "ALL" || onlineFilter !== "ALL") && (
+                  {(queueSearch || riskFilter !== "ALL" || verifyFilter !== "ALL" || onlineFilter !== "ALL" || lifecycleFilter !== "ALL") && (
                     <button
                       type="button"
                       className="btn secondary sm"
@@ -1111,6 +1114,7 @@ export default function App() {
                         setRiskFilter("ALL");
                         setVerifyFilter("ALL");
                         setOnlineFilter("ALL");
+                        setLifecycleFilter("ALL");
                       }}
                     >
                       Clear Filters
@@ -1146,6 +1150,11 @@ export default function App() {
                     <option value="ALL">All Availability</option>
                     <option value="ONLINE">Site Online / Captured</option>
                     <option value="OFFLINE">Failed Access / Offline</option>
+                  </select>
+                  <select value={lifecycleFilter} onChange={(e) => setLifecycleFilter(e.target.value)}>
+                    <option value="ALL">All Domain Statuses</option>
+                    <option value="UNDER_MONITORING">Under Monitoring</option>
+                    <option value="PREVIOUSLY_ACTIONED">Previously Actioned</option>
                   </select>
                   <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
                     <option value="web_risk_desc">Sort: Website Risk ↓</option>
@@ -1200,6 +1209,12 @@ export default function App() {
                           <span className={`badge ${a.site_online ? "CAPTURED" : "FAILED_ACCESS"}`}>
                             {a.site_online ? `HTTP ${a.http_status}` : a.capture_failure_reason || "Offline"}
                           </span>
+                          {a.under_monitoring && (
+                            <span className="badge UNDER_MONITORING">Under Monitoring</span>
+                          )}
+                          {a.previously_actioned && (
+                            <span className="badge PREVIOUSLY_ACTIONED">Previously Actioned</span>
+                          )}
                         </div>
                         <div className="bars">
                           <RiskBar label="Website Risk" pct={a.website_risk_pct} color="#ef4444" />
