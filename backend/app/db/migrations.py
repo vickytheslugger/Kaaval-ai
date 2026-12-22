@@ -32,6 +32,7 @@ def ensure_schema_migrations() -> None:
 
             # Ensure newer risk_assessments and evidence_vault columns exist on pre-existing volumes
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS agent_trace JSONB DEFAULT '[]'::jsonb;")
+            cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS decision_log JSONB DEFAULT '[]'::jsonb;")
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS evidence_attachments JSONB DEFAULT '[]'::jsonb;")
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS verification_history JSONB DEFAULT '[]'::jsonb;")
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS nodal_approval_status VARCHAR(32) DEFAULT 'Pending';")

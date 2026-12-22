@@ -184,6 +184,7 @@ def classify_fraud_type_with_metadata(
     is_lookalike: bool,
     blacklist_status: str,
     has_corroborating_evidence: bool = True,
+    use_llm: bool = True,
 ) -> Dict[str, Any]:
     if is_benign:
         return {
@@ -256,6 +257,17 @@ def classify_fraud_type_with_metadata(
                 "ai_uncertainty_reason": "",
             }
 
+    if not use_llm:
+        return {
+            "website_type": "Suspicious website - category undetermined",
+            "fraud_type": "Suspicious website - category undetermined",
+            "confidence": 0.55,
+            "ai_used": False,
+            "ai_fallback_used": True,
+            "ai_uncertainty": "high",
+            "ai_uncertainty_reason": "Local Ollama skipped (use_llm=False); rule-based undetermined baseline used.",
+        }
+
     ai_res = _llm_classify_fallback_with_meta(domain, narrative, page_title, visible_text)
     return {
         "website_type": ai_res["website_type"],
@@ -293,6 +305,7 @@ def classify_fraud_type(
         is_lookalike=is_lookalike,
         blacklist_status=blacklist_status,
         has_corroborating_evidence=has_corroborating_evidence,
+        use_llm=use_llm,
     )
     return (res["website_type"], res["fraud_type"], res["confidence"])
 
@@ -979,6 +992,7 @@ def evaluate_dual_risk_in_memory(
     zone_b: Dict[str, Any],
     correlation_signals: Optional[Dict[str, Any]] = None,
     rules: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
 ) -> Dict[str, Any]:
     """Pure dual risk evaluation (Website + Payment scored separately) without requiring DB persistence."""
     if is_social_platform_domain(domain):
@@ -1102,6 +1116,7 @@ def evaluate_dual_risk_in_memory(
         is_lookalike=is_lookalike,
         blacklist_status=blacklist_status,
         has_corroborating_evidence=has_corroborating_evidence,
+        use_llm=use_llm,
     )
     website_type = cls_meta["website_type"]
     fraud_type = cls_meta["fraud_type"]
@@ -1170,6 +1185,7 @@ def evaluate_dual_risk(
     agent_trace: Optional[List[Dict[str, Any]]] = None,
     correlation_signals: Optional[Dict[str, Any]] = None,
     rules: Optional[Dict[str, Any]] = None,
+    use_llm: bool = True,
 ) -> Dict[str, Any]:
     dom_intel = zone_b.get("domain_intel") or {}
     corr_sig = (
@@ -1187,6 +1203,7 @@ def evaluate_dual_risk(
         zone_b=zone_b,
         correlation_signals=corr_sig,
         rules=rules,
+        use_llm=use_llm,
     )
     pay_intel = result["payment_intel"]
 
