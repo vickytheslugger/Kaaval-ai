@@ -290,15 +290,20 @@ def health():
 @app.post("/collect")
 async def collect_url(req: CollectRequest):
     url = req.url.strip()
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    target_domain = (req.domain or host).lower()
     captured_at = datetime.now(timezone.utc).isoformat()
 
     # SSRF / Private-IP / Cloud Metadata Pre-Flight & Hop-by-Hop Redirect Gate
     pre_block = validate_url_target(url)
     if pre_block and pre_block != "DNS_FAIL":
         raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {pre_block}")
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    target_domain = (req.domain or host).strip().rstrip(".").lower()
+    if target_domain:
+        dom_block = validate_url_target(f"https://{target_domain}/")
+        if dom_block and dom_block != "DNS_FAIL":
+            raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered on domain: {dom_block}")
 
     validated_chain = await resolve_and_validate_redirects(url)
     if validated_chain == ["DNS_FAIL"] or pre_block == "DNS_FAIL":

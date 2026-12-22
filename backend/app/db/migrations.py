@@ -9,6 +9,27 @@ def ensure_schema_migrations() -> None:
     default_interval = max(60, int(os.getenv("MONITOR_INTERVAL_SECONDS", "1800")))
     try:
         with conn.cursor() as cur:
+            cur.execute("ALTER TABLE complaints ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE;")
+            cur.execute("ALTER TABLE complaints ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;")
+            cur.execute(
+                """
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1
+                        FROM information_schema.referential_constraints
+                        WHERE constraint_name = 'evidence_vault_indicator_id_fkey'
+                          AND delete_rule = 'CASCADE'
+                    ) THEN
+                        ALTER TABLE evidence_vault DROP CONSTRAINT evidence_vault_indicator_id_fkey;
+                        ALTER TABLE evidence_vault
+                            ADD CONSTRAINT evidence_vault_indicator_id_fkey
+                            FOREIGN KEY (indicator_id) REFERENCES indicators(id) ON DELETE RESTRICT;
+                    END IF;
+                END $$;
+                """
+            )
+
             # Ensure newer risk_assessments and evidence_vault columns exist on pre-existing volumes
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS agent_trace JSONB DEFAULT '[]'::jsonb;")
             cur.execute("ALTER TABLE risk_assessments ADD COLUMN IF NOT EXISTS evidence_attachments JSONB DEFAULT '[]'::jsonb;")

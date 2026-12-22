@@ -65,8 +65,9 @@ def regex_extract(text: str) -> Dict[str, List[str]]:
             uri_upis.append(info["pa"])
 
     raw_upis = re.findall(r"\b[a-zA-Z0-9.\-_]{2,64}@[a-zA-Z]{2,24}(?!(?:\.[a-zA-Z0-9]|[\-a-zA-Z0-9]))", clean)
+    valid_raw_upis = [u for u in raw_upis if is_valid_upi_vpa(u, require_known_handle=True)]
     upi_ids = [
-        u for u in (uri_upis + raw_upis)
+        u for u in (uri_upis + valid_raw_upis)
         if u.lower() not in {e.lower() for e in emails} and is_valid_upi_vpa(u)
     ]
 

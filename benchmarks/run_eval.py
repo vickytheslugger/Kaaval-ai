@@ -1,8 +1,9 @@
+import os
 import time
 import httpx
 
-ZONE_A = "http://127.0.0.1:8000"
-ZONE_B = "http://127.0.0.1:8001"
+ZONE_A = os.getenv("ZONE_A_URL", "http://127.0.0.1:8000")
+ZONE_B = os.getenv("ZONE_B_URL", "http://127.0.0.1:8001")
 
 EXPECTED_LABELS = {
     "sbi-kyc-verify.xyz": ("Phishing website", True),
@@ -15,15 +16,31 @@ EXPECTED_LABELS = {
     "onlinesbi.sbi": ("Benign/legitimate website", False),
 }
 
+
+def _auth_headers(client: httpx.Client) -> dict:
+    username = os.getenv("KAAVAL_BENCHMARK_USERNAME", "").strip()
+    password = os.getenv("KAAVAL_BENCHMARK_PASSWORD", "")
+    if not username or not password:
+        raise RuntimeError(
+            "Set KAAVAL_BENCHMARK_USERNAME and KAAVAL_BENCHMARK_PASSWORD env vars to run authenticated benchmarks."
+        )
+    resp = client.post(f"{ZONE_A}/api/auth/login", json={"username": username, "password": password})
+    resp.raise_for_status()
+    tok = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {tok}"}
+
+
 def main():
     print("=" * 68)
     print(" KAAVAL-AI — END-TO-END COMPLIANCE & PERFORMANCE BENCHMARK")
     print("=" * 68)
 
     with httpx.Client(timeout=30.0) as client:
+        hdrs = _auth_headers(client)
+
         # 1. Classification Accuracy & Benign False-Positive Rate
         t0 = time.perf_counter()
-        assessments = client.get(f"{ZONE_A}/api/assessments").json()
+        assessments = client.get(f"{ZONE_A}/api/assessments", headers=hdrs).json()
         list_ms = (time.perf_counter() - t0) * 1000
 
         correct = 0
@@ -56,23 +73,23 @@ def main():
         unverified = next((a for a in assessments if a["officer_verification_status"] != "Confirmed"), None)
         hitl_enforced = True
         if unverified:
-            gate_resp = client.post(f"{ZONE_A}/api/assessments/{unverified['id']}/generate-legal")
+            gate_resp = client.post(f"{ZONE_A}/api/assessments/{unverified['id']}/generate-legal", headers=hdrs)
             hitl_enforced = gate_resp.status_code == 403
 
         # 4. Hash-Chain & On-Disk Artifact Integrity
-        chain = client.get(f"{ZONE_A}/api/vault/verify-chain").json()
+        chain = client.get(f"{ZONE_A}/api/vault/verify-chain", headers=hdrs).json()
 
         # 5. NetworkX Mule Graph Latency & Flagging
         t1 = time.perf_counter()
-        graph = client.get(f"{ZONE_A}/api/graph/transactions").json()
+        graph = client.get(f"{ZONE_A}/api/graph/transactions", headers=hdrs).json()
         graph_ms = (time.perf_counter() - t1) * 1000
 
         # 6. Section C 24-Column Export Verification
-        exp = client.get(f"{ZONE_A}/api/export/consolidated").json()
+        exp = client.get(f"{ZONE_A}/api/export/consolidated", headers=hdrs).json()
 
         # 7. Periodic Drift Monitor Check (Req p)
         t2 = time.perf_counter()
-        drift = client.post(f"{ZONE_A}/api/monitor/check-drift").json()
+        drift = client.post(f"{ZONE_A}/api/monitor/check-drift", headers=hdrs).json()
         drift_ms = (time.perf_counter() - t2) * 1000
 
     print(f"1. Fraud Classification Accuracy : {correct}/{len(EXPECTED_LABELS)} ({acc:.1f}%)")

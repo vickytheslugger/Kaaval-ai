@@ -2,6 +2,24 @@
 
 All notable changes to Kaaval-AI are documented in this file.
 
+## [Final QA Remediation] - 2026-12-22
+
+### Fixed
+- **High — Obfuscated `[.]` URL Crash (`backend/app/scoring/payment_intel.py`, `backend/app/scoring/risk_engine.py`)**:
+  - Added `_deobfuscate_urls()` normalization (`hxxp[s]://`, `[.]`, `(.)`, `[dot]`) across narrative/page inputs and guarded `urlparse()` with `ValueError` handling inside `_apex_host()`, eliminating `ValueError: Invalid IPv6 URL` crashes on obfuscated NCRP complaint narratives (`datasets/ncrp_daily_sample.csv`).
+- **High — Evidence Hash-Chain Preservation on Complaint Deletion (`backend/app/main.py`, `db/init.sql`, `backend/app/db/migrations.py`, `backend/app/graph/fraud_ring.py`)**:
+  - Added `is_archived` / `archived_at` columns on `complaints`, updated `evidence_vault.indicator_id` FK from `ON DELETE CASCADE` to `ON DELETE RESTRICT`, and updated `delete_complaint()` to archive and redact `complaints` PII while preserving hash-chained `evidence_vault` records and filtering archived complaints from active API/export/graph/stats queries.
+- **Medium/Low — Payment Intelligence, Extractor & Local AI False Positives (`payment_intel.py`, `risk_engine.py`, `extractor.py`, `config/rules.yaml`, `local_ai.py`)**:
+  - Excluded `upi://` and non-HTTP(S) schemes from `external_payment_domains` (`PAY_10`).
+  - Prevented `"PhonePe PG"` / card-only checkout mentions from leaking `"UPI"` mode; fixed `PAY_15` (`repeated_identifier_changes`) to trigger only on true identifier rotation across prior history; exempted verified merchant QR VPAs (`mc=` / `paytmqr`) from `PAY_04`; prevented `Unknown QR` on recognised Razorpay checkouts from triggering `PAY_13`; excluded advisory/awareness gambling warnings from `PAY_08`; restricted `PAY_09` applicability to mismatched non-standard gateway hosts.
+  - Restricted un-schemed raw UPI VPA extraction (`extractor.py`) to `KNOWN_UPI_PSP_HANDLES` and rejected system host handles (`localhost`, `bastion`, etc.).
+  - Synchronized all 21 categories in `config/rules.yaml` with `VALID_21_CATEGORIES` and enforced JSON Schema `enum` constraints in `classify_with_local_ollama()`.
+- **Medium/Low — API Security, Validation, Rate Limiting, Exports & Zone B SSRF (`main.py`, `security.py`, `auth.py`, `connection.py`, `redis_client.py`, `ssrf_guard.py`, `collector.py`, `benchmarks/`)**:
+  - Authenticated `GET /api/auth/roles` with rate limiting; replaced hardcoded `agent_1_*` audit actors on ingest routes with `current_user["officer_id"]`; added strict numeric/list validation in `POST /api/rules`; added rate limits on export, download, graph, and vault-verification routes; fixed Redis `SlidingWindowRateLimiter` to `zrem` rejected attempts; checked full-file NUL bytes across uploads; added CWE-1236 formula-injection escaping and per-complaint deduplication (`DISTINCT ON (c.id, i.normalized_value)`) in `_build_consolidated_export()`.
+  - Stripped trailing dots in `ssrf_guard.py` (`validate_url_syntax`) blocking `http://127.0.0.1./` bypasses and validated `req.domain` in `sandbox-worker/collector.py`.
+  - Updated `load_dotenv(encoding="utf-8-sig")` across config loaders and added env-based auth + dataset overwrite guard in `benchmarks/run_eval.py` and `benchmarks/test_real_world.py`.
+- **Regression Tests**: Added targeted regression coverage in `test_payment_intel_and_risk.py` (`test_15`), `test_security_hardening.py` (`test_e1`), `test_evidence_verification_notices.py` (`test_f`), and `test_intel_correlation_ai.py` (`test_d3`).
+
 ## [Frontend Cybercrime Investigation Workbench Polish] - 2026-12-21
 
 ### Added

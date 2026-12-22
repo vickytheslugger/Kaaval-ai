@@ -2,6 +2,7 @@ import copy
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from backend.app.agents.extractor import extract_indicators, regex_extract
 from backend.app.agents.zone_b_client import _derive_payment_signals
@@ -567,6 +568,148 @@ class TestPhase1PaymentIntelAndRiskScoring(unittest.TestCase):
         self.assertEqual(params[4], "js.stripe.com")
         self.assertEqual(params[8], "No")
         self.assertEqual(json.loads(params[9]), [])
+
+    # 15. QA Remediation Regression Tests (obfuscated [.] URLs, PAY_10, PhonePe PG, PAY_04, PAY_15, PAY_13, PAY_08, VPA handles)
+    def test_15_qa_remediation_regressions(self) -> None:
+        import pandas as pd
+
+        # 1. Raw ncrp_daily_sample.csv narratives containing https://...[.]... must not crash evaluate_dual_risk_in_memory
+        df = pd.read_csv("datasets/ncrp_daily_sample.csv")
+        with patch("backend.app.scoring.risk_engine.classify_with_local_ollama", return_value={
+            "website_type": "Suspicious website - category undetermined",
+            "fraud_type": "Suspicious website - category undetermined",
+            "confidence": 0.55,
+            "uncertainty": "high",
+            "uncertainty_reason": "mock",
+            "ai_used": False,
+            "ai_fallback_used": True,
+        }):
+            for _, row in df.iterrows():
+                narr = str(row["Crime_Additional_Information"])
+                dom_res = evaluate_dual_risk_in_memory(
+                    domain="instant-loan-approve.in",
+                    narrative=narr,
+                    correlation_status="New",
+                    blacklist_status="Not Found",
+                    is_lookalike=False,
+                    zone_b={
+                        "site_online": True,
+                        "original_url": "https://instant-loan-approve.in",
+                        "final_url": "https://instant-loan-approve.in",
+                        "visible_text": "Apply instant loan online.",
+                        "detected_elements": {},
+                        "decoded_qr_payloads": [],
+                        "domain_intel": {"domain_age_days": 5},
+                    },
+                    rules=self.rules,
+                )
+                self.assertIn("payment_risk_pct", dom_res)
+
+        # 2. upi://pay QR must NOT add 'pay' to external_payment_domains or trigger PAY_10
+        upi_sig = extract_payment_intelligence(
+            domain="example-shop.in",
+            visible_text="Scan UPI QR to pay.",
+            elems={"payment_page": True},
+            decoded_qrs=["upi://pay?pa=scam99@okaxis&pn=PayNow"],
+        )
+        self.assertNotIn("pay", upi_sig["external_payment_domains"])
+
+        # 3. PhonePe PG card-only checkout must NOT leak 'UPI' mode
+        pp_sig = extract_payment_intelligence(
+            domain="legit-merchant.in",
+            visible_text="Checkout Credit Card and Net Banking. Powered by PhonePe Payment Gateway.",
+            elems={"payment_page": True, "script_urls": ["https://mercury.phonepe.com/web/bundle.js"]},
+            decoded_qrs=[],
+            narrative="User opened checkout via PhonePe PG for credit card payment.",
+        )
+        self.assertEqual(pp_sig["gateway"], "PhonePe PG")
+        self.assertNotIn("UPI", pp_sig["modes"])
+
+        # 4. Verified merchant QR (paytmqr with mc=5411) must NOT trigger PAY_04
+        paytm_res = evaluate_dual_risk_in_memory(
+            domain="acmemart.in",
+            narrative="Paid at AcmeMart online.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://acmemart.in/pay",
+                "final_url": "https://acmemart.in/pay",
+                "visible_text": "Checkout via Paytm PG",
+                "detected_elements": {"payment_page": True, "script_urls": ["https://securegw.paytm.in/merchantpgpui/checkout.js"]},
+                "decoded_qr_payloads": ["upi://pay?pa=paytmqr281005@paytm&pn=AcmeMart&mc=5411&tr=TXN123"],
+                "domain_intel": {"domain_age_days": 900},
+            },
+            rules=self.rules,
+        )
+        paytm_ids = {f["rule_id"] for f in paytm_res["payment_red_flags"]}
+        self.assertNotIn("PAY_04", paytm_ids)
+
+        # 5. PAY_15 must NOT fire on unchanged VPA + bank account, and MUST fire when prior VPA rotated away
+        unchanged = extract_payment_intelligence(
+            domain="x.example",
+            visible_text="Pay via scam99@okaxis or A/C 918273645501.",
+            elems={},
+            decoded_qrs=[],
+            prior_payment_identifiers=["scam99@okaxis"],
+        )
+        self.assertFalse(unchanged["repeated_identifier_changes"])
+        rotated = extract_payment_intelligence(
+            domain="x.example",
+            visible_text="Pay via newmule@ybl.",
+            elems={},
+            decoded_qrs=[],
+            prior_payment_identifiers=["oldmule@okaxis"],
+        )
+        self.assertTrue(rotated["repeated_identifier_changes"])
+
+        # 6. Unknown QR on recognised Razorpay checkout must NOT trigger PAY_13
+        rzp_unknown = evaluate_dual_risk_in_memory(
+            domain="merch.in",
+            narrative="",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://merch.in/checkout",
+                "final_url": "https://merch.in/checkout",
+                "visible_text": "Pay via Razorpay Credit Card.",
+                "detected_elements": {"payment_page": True, "script_urls": ["https://checkout.razorpay.com/v1/checkout.js"]},
+                "decoded_qr_payloads": ["OPAQUE-INVENTORY-88412"],
+                "domain_intel": {"domain_age_days": 400},
+            },
+            rules=self.rules,
+        )
+        self.assertNotIn("PAY_13", {f["rule_id"] for f in rzp_unknown["payment_red_flags"]})
+
+        # 7. Advisory/awareness text mentioning 'betting' / 'gambling' must NOT trigger PAY_08
+        adv_res = evaluate_dual_risk_in_memory(
+            domain="cyber-portal.example",
+            narrative="",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://cyber-portal.example/pay",
+                "final_url": "https://cyber-portal.example/pay",
+                "visible_text": "Cyber safety advisory: beware of illegal gambling and betting scams. Pay fee via Razorpay.",
+                "detected_elements": {"payment_page": True, "script_urls": ["https://checkout.razorpay.com/v1/checkout.js"]},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": 400},
+            },
+            rules=self.rules,
+        )
+        self.assertNotIn("PAY_08", {f["rule_id"] for f in adv_res["payment_red_flags"]})
+
+        # 8. Non-PSP admin handles (root@bastion, test@localhost) must NOT be extracted as upi_id
+        ext = regex_extract("ssh root@bastion or http://test@localhost and genuine fraud99@okaxis and upi://pay?pa=mule@custombank")
+        self.assertNotIn("root@bastion", ext["upi_ids"])
+        self.assertNotIn("test@localhost", ext["upi_ids"])
+        self.assertIn("fraud99@okaxis", ext["upi_ids"])
+        self.assertIn("mule@custombank", ext["upi_ids"])
 
 
 if __name__ == "__main__":

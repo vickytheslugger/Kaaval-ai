@@ -111,14 +111,16 @@ class SlidingWindowRateLimiter:
         client = get_redis_client()
         if client is not None:
             rkey = f"kaaval:rl:{key}"
+            member = f"{now}:{time.perf_counter_ns()}"
             try:
                 pipe = client.pipeline()
                 pipe.zremrangebyscore(rkey, 0, now - window_seconds)
-                pipe.zadd(rkey, {f"{now}:{time.perf_counter_ns()}": now})
+                pipe.zadd(rkey, {member: now})
                 pipe.zcard(rkey)
                 pipe.expire(rkey, window_seconds + 5)
                 _, _, count, _ = pipe.execute()
                 if int(count) > max_requests:
+                    client.zrem(rkey, member)
                     return False, max(1, window_seconds)
                 return True, 0
             except Exception:
@@ -210,17 +212,17 @@ def _validate_file_signature(ext: str, data: bytes) -> None:
         if not data.startswith(b"\xff\xd8\xff"):
             raise HTTPException(status_code=400, detail="Invalid JPEG image header.")
     elif ext in (".csv", ".txt", ".json"):
-        if b"\x00" in data[:8192]:
+        if b"\x00" in data:
             raise HTTPException(status_code=400, detail=f"Binary NUL bytes are not allowed in {ext} uploads.")
         try:
-            text_sample = data[:8192].decode("utf-8")
+            text_val = data.decode("utf-8")
             if ext == ".json":
-                json.loads(data.decode("utf-8"))
+                json.loads(text_val)
         except UnicodeDecodeError:
             if ext == ".json":
                 raise HTTPException(status_code=400, detail="Uploaded .json file is not valid UTF-8 JSON.")
             try:
-                data[:8192].decode("latin-1")
+                data.decode("latin-1")
             except UnicodeDecodeError:
                 raise HTTPException(status_code=400, detail=f"Uploaded {ext} file is not valid text.")
         except Exception:

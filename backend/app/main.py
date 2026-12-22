@@ -127,7 +127,10 @@ def health_check():
 
 
 @app.get("/api/auth/roles")
-def get_station_roles():
+def get_station_roles(
+    current_user: dict = Depends(get_current_user),
+    _: None = Depends(rate_limit("auth_roles", 30, 60)),
+):
     return {"roles": list_public_roles()}
 
 
@@ -320,7 +323,7 @@ async def ingest_ncrp_file(
                     VALUES (%s, %s, %s, %s, %s)
                     """,
                     (
-                        "agent_1_extractor",
+                        current_user["officer_id"],
                         "INGEST_AND_CORRELATE",
                         "complaint",
                         complaint_uuid,
@@ -328,6 +331,8 @@ async def ingest_ncrp_file(
                             "ncrp_id": ncrp_id,
                             "indicator_count": len(row_indicators),
                             "new_indicators_inserted": row_new_count,
+                            "pipeline_stage": "agent_1_extractor",
+                            "role": current_user["role"],
                         }),
                     ),
                 )
@@ -446,6 +451,7 @@ def list_complaints(
                        ) AS primary_verification_status
                 FROM complaints c
                 LEFT JOIN indicators i ON i.complaint_id = c.id
+                WHERE COALESCE(c.is_archived, FALSE) = FALSE
                 GROUP BY c.id
                 ORDER BY c.ingested_at DESC
                 LIMIT %s
@@ -470,6 +476,7 @@ def list_indicators(
                 SELECT c.ncrp_complaint_id, i.indicator_type, i.normalized_value, i.correlation_status, i.first_seen
                 FROM indicators i
                 JOIN complaints c ON c.id = i.complaint_id
+                WHERE COALESCE(c.is_archived, FALSE) = FALSE
                 ORDER BY i.first_seen DESC
                 LIMIT %s
                 """,
@@ -485,7 +492,10 @@ from backend.app.agents.correlator import check_typosquat
 from backend.app.scoring.risk_engine import evaluate_dual_risk
 
 @app.get("/api/graph/transactions")
-def get_transaction_graph(current_user: dict = Depends(require_permissions("investigations:read"))):
+def get_transaction_graph(
+    current_user: dict = Depends(require_permissions("investigations:read")),
+    _: None = Depends(rate_limit("graph_read", 60, 60)),
+):
     return analyze_transaction_graph()
 
 
@@ -494,6 +504,7 @@ def get_fraud_ring_graph(
     syndicates_only: bool = Query(False, description="Return only multi-complaint Syndicate Clusters"),
     include_transactions: bool = Query(True, description="Include uploaded UPI/IMPS transaction edges when present"),
     current_user: dict = Depends(require_permissions("investigations:read")),
+    _: None = Depends(rate_limit("graph_read", 60, 60)),
 ):
     return build_fraud_ring_graph(
         syndicates_only=syndicates_only,
@@ -512,6 +523,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
     try:
         with conn.cursor() as cur:
             where_clauses = [
+                "COALESCE(c.is_archived, FALSE) = FALSE",
                 "i.indicator_type = 'domain'",
                 "i.normalized_value NOT IN ('chat.whatsapp.com', 'fb.com')",
             ]
@@ -723,7 +735,7 @@ async def ingest_complaint_letter(
                 VALUES (%s, %s, %s, %s, %s)
                 """,
                 (
-                    "agent_1_letter_intake",
+                    current_user["officer_id"],
                     "INGEST_COMPLAINT_LETTER",
                     "complaint",
                     complaint_uuid,
@@ -732,6 +744,8 @@ async def ingest_complaint_letter(
                         "source_file": filename,
                         "format": parsed["format"],
                         "indicator_count": len(row_indicators),
+                        "pipeline_stage": "agent_1_letter_intake",
+                        "role": current_user["role"],
                     }),
                 ),
             )
@@ -788,6 +802,7 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     JOIN indicators i ON i.id = r.indicator_id
                     JOIN complaints c ON c.id = i.complaint_id
                     LEFT JOIN evidence_vault e ON e.id = r.evidence_id
+                    WHERE COALESCE(c.is_archived, FALSE) = FALSE
                     ORDER BY i.normalized_value, e.captured_at DESC NULLS LAST, r.id DESC
                 ) latest
                 ORDER BY latest.website_risk_pct DESC
@@ -1345,6 +1360,15 @@ def approve_sec79_takedown(
     finally:
         conn.close()
 
+def _escape_spreadsheet_cell(val: Any) -> Any:
+    """Prevent CSV/Excel formula injection (CWE-1236) on untrusted text fields."""
+    if not isinstance(val, str):
+        return val
+    if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
 def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optional[str] = None):
     """Build and persist the 24-column Section C Consolidated Record to XLSX & CSV."""
     conn = get_db_conn()
@@ -1352,7 +1376,7 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT DISTINCT ON (i.normalized_value)
+                SELECT DISTINCT ON (c.id, i.normalized_value)
                     c.ncrp_complaint_id,
                     e.original_url,
                     e.final_url,
@@ -1383,7 +1407,8 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 JOIN complaints c ON c.id = i.complaint_id
                 LEFT JOIN evidence_vault e ON e.id = r.evidence_id
                 LEFT JOIN blacklist_entries b ON LOWER(b.indicator_value) = LOWER(i.normalized_value)
-                ORDER BY i.normalized_value, r.verified_at DESC NULLS LAST
+                WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                ORDER BY c.id, i.normalized_value, r.verified_at DESC NULLS LAST
                 """
             )
             rows = cur.fetchall()
@@ -1392,7 +1417,7 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
         for row in rows:
             pay_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["payment_red_flags"] or [])]
             web_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["website_red_flags"] or [])]
-            records.append({
+            raw_rec = {
                 "Complaint ID": row["ncrp_complaint_id"],
                 "URL": row["original_url"],
                 "Final URL": row["final_url"] or "N/A",
@@ -1417,7 +1442,8 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 "Reviewer Remarks": row["officer_remarks"] or "",
                 "Action Recommended": row["action_recommended"],
                 "Date/Time": row["captured_at"].isoformat() if row["captured_at"] else "",
-            })
+            }
+            records.append({k: _escape_spreadsheet_cell(v) for k, v in raw_rec.items()})
 
         df = pd.DataFrame(records)
         DATASETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1441,13 +1467,17 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
             "rows_exported": len(df),
             "xlsx_path": str(xlsx_path),
             "csv_path": str(csv_path),
+            "records": records[:50],
         }
     finally:
         conn.close()
 
 
 @app.get("/api/export/consolidated")
-def export_24_column_consolidated(current_user: dict = Depends(require_permissions("exports:read"))):
+def export_24_column_consolidated(
+    current_user: dict = Depends(require_permissions("exports:read")),
+    _: None = Depends(rate_limit("exports", 20, 60)),
+):
     """Exports the exact 24-column Section C Consolidated Record to XLSX & CSV."""
     return _build_consolidated_export(actor_id=current_user["officer_id"], actor_role=current_user["role"])
 
@@ -1482,21 +1512,22 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS cnt FROM complaints")
+            cur.execute("SELECT COUNT(*) AS cnt FROM complaints WHERE COALESCE(is_archived, FALSE) = FALSE")
             complaints_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM indicators")
+            cur.execute("SELECT COUNT(*) AS cnt FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE COALESCE(c.is_archived, FALSE) = FALSE")
             extracted_indicators_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT normalized_value FROM indicators WHERE indicator_type = 'domain') d")
+            cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT i.normalized_value FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE i.indicator_type = 'domain' AND COALESCE(c.is_archived, FALSE) = FALSE) d")
             unique_domains_cnt = cur.fetchone()["cnt"]
             cur.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM (
-                    SELECT normalized_value
-                    FROM indicators
-                    WHERE indicator_type = 'domain'
-                    GROUP BY normalized_value
-                    HAVING COUNT(DISTINCT complaint_id) > 1
-                        OR BOOL_OR(correlation_status IN ('Previously Reported', 'Correlated', 'Syndicate', 'Repeated'))
+                    SELECT i.normalized_value
+                    FROM indicators i
+                    JOIN complaints c ON c.id = i.complaint_id
+                    WHERE i.indicator_type = 'domain' AND COALESCE(c.is_archived, FALSE) = FALSE
+                    GROUP BY i.normalized_value
+                    HAVING COUNT(DISTINCT i.complaint_id) > 1
+                        OR BOOL_OR(i.correlation_status IN ('Previously Reported', 'Correlated', 'Syndicate', 'Repeated'))
                 ) prev_doms
                 """
             )
@@ -1511,13 +1542,13 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
                 """
             )
             blacklisted_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments")
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE COALESCE(c.is_archived, FALSE) = FALSE")
             assessments_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE risk_level IN ('Critical', 'High')")
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE r.risk_level IN ('Critical', 'High') AND COALESCE(c.is_archived, FALSE) = FALSE")
             high_risk_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE officer_verification_status IN ('Confirmed', 'Modified')")
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE r.officer_verification_status IN ('Confirmed', 'Modified') AND COALESCE(c.is_archived, FALSE) = FALSE")
             verified_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE officer_verification_status IN ('Pending', 'Requires Further Examination')")
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE r.officer_verification_status IN ('Pending', 'Requires Further Examination') AND COALESCE(c.is_archived, FALSE) = FALSE")
             pending_verification_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM domain_monitor_alerts WHERE acknowledged = FALSE")
             monitoring_alerts_cnt = cur.fetchone()["cnt"]
@@ -1632,8 +1663,31 @@ def update_rules_yaml(
 ):
     try:
         parsed = yaml.safe_load(req.raw_yaml)
-        if not isinstance(parsed, dict) or "thresholds" not in parsed:
-            raise ValueError("Invalid rules.yaml structure: missing thresholds")
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("thresholds"), dict):
+            raise ValueError("Invalid rules.yaml structure: missing thresholds mapping")
+        thr = parsed["thresholds"]
+        for k in ("low_max", "medium_max", "high_max"):
+            if k not in thr or isinstance(thr[k], bool) or not isinstance(thr[k], (int, float)):
+                raise ValueError(f"thresholds.{k} must be numeric")
+        if not (0 <= float(thr["low_max"]) < float(thr["medium_max"]) < float(thr["high_max"]) <= 100):
+            raise ValueError("thresholds must satisfy 0 <= low_max < medium_max < high_max <= 100")
+
+        for rule_section in ("website_red_flags", "payment_red_flags"):
+            if rule_section in parsed:
+                rules_list = parsed[rule_section]
+                if not isinstance(rules_list, list):
+                    raise ValueError(f"{rule_section} must be a list")
+                for idx, item in enumerate(rules_list):
+                    if not isinstance(item, dict) or not str(item.get("id") or "").strip():
+                        raise ValueError(f"{rule_section}[{idx}] missing valid 'id'")
+                    wt = item.get("weight")
+                    if isinstance(wt, bool) or not isinstance(wt, (int, float)) or float(wt) < 0:
+                        raise ValueError(f"{rule_section}[{idx}] weight must be numeric >= 0")
+
+        if "fraud_categories" in parsed:
+            cats = parsed["fraud_categories"]
+            if not isinstance(cats, list) or not cats or not all(isinstance(c, str) and c.strip() for c in cats):
+                raise ValueError("fraud_categories must be a non-empty list of strings")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"YAML Validation Failed: {e}")
 
@@ -1677,12 +1731,18 @@ def download_legal_doc(
     return FileResponse(path, filename=path.name, media_type=media_type)
 
 @app.get("/api/download/report")
-def download_consolidated_xlsx(current_user: dict = Depends(require_permissions("exports:read"))):
+def download_consolidated_xlsx(
+    current_user: dict = Depends(require_permissions("exports:read")),
+    _: None = Depends(rate_limit("exports", 20, 60)),
+):
     res = _build_consolidated_export(actor_id=current_user["officer_id"], actor_role=current_user["role"])
     return FileResponse(res["xlsx_path"], filename="Kaaval_AI_24Col_Consolidated_Report.xlsx")
 
 @app.get("/api/vault/verify-chain")
-def verify_evidence_chain(current_user: dict = Depends(require_permissions("evidence:verify"))):
+def verify_evidence_chain(
+    current_user: dict = Depends(require_permissions("evidence:verify")),
+    _: None = Depends(rate_limit("vault_verify", 30, 60)),
+):
     """Cryptographically verifies append-only hash-chain, deterministic manifests & on-disk SHA-256 integrity."""
     conn = get_db_conn()
     try:
@@ -1871,16 +1931,17 @@ def delete_complaint(
     current_user: dict = Depends(require_permissions("complaints:delete")),
     _: None = Depends(rate_limit("complaint_delete", 20, 60)),
 ):
-    """Deletes a complaint and all linked indicators/assessments/evidence while preserving an immutable audit_log entry."""
+    """Delete or safely archive/redact a complaint without breaking append-only evidence_vault hash chains."""
     actor_id = current_user["officer_id"]
 
     conn = get_db_conn()
     files_to_remove = []
     ind_ids, ev_ids, assess_ids = [], [], []
+    archived_for_chain = False
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, ncrp_complaint_id, source_file FROM complaints WHERE ncrp_complaint_id = %s",
+                "SELECT id, ncrp_complaint_id, source_file FROM complaints WHERE ncrp_complaint_id = %s AND COALESCE(is_archived, FALSE) = FALSE",
                 (ncrp_complaint_id,),
             )
             comp = cur.fetchone()
@@ -1894,14 +1955,11 @@ def delete_complaint(
 
             if ind_ids:
                 cur.execute(
-                    "SELECT * FROM evidence_vault WHERE indicator_id = ANY(%s::uuid[])",
+                    "SELECT id, indicator_id, screenshot_path, html_path FROM evidence_vault WHERE indicator_id = ANY(%s::uuid[])",
                     (ind_ids,),
                 )
                 for r in cur.fetchall():
                     ev_ids.append(str(r["id"]))
-                    for key in ("screenshot_path", "html_path", "screenshot_file", "html_file"):
-                        if r.get(key):
-                            files_to_remove.append(r[key])
 
                 cur.execute(
                     "SELECT id FROM risk_assessments WHERE indicator_id = ANY(%s::uuid[])",
@@ -1909,33 +1967,50 @@ def delete_complaint(
                 )
                 assess_ids = [str(r["id"]) for r in cur.fetchall()]
 
-            # Safely clear any optional child tables referencing this complaint/assessment
+            # Clear optional child tables referencing assessments/complaints (never touching evidence_vault!)
             cur.execute(
                 """
                 SELECT table_name, column_name
                 FROM information_schema.columns
                 WHERE table_schema = 'public'
                   AND table_name NOT IN ('complaints', 'indicators', 'evidence_vault', 'risk_assessments', 'audit_log')
-                  AND column_name IN ('assessment_id', 'evidence_id', 'indicator_id', 'complaint_id')
+                  AND column_name IN ('assessment_id', 'indicator_id', 'complaint_id')
                 """
             )
             for ref in cur.fetchall():
                 tbl, col = ref["table_name"], ref["column_name"]
                 if col == "assessment_id" and assess_ids:
                     cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" = ANY(%s::uuid[])', (assess_ids,))
-                elif col == "evidence_id" and ev_ids:
-                    cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" = ANY(%s::uuid[])', (ev_ids,))
-                elif col == "indicator_id" and ind_ids:
+                elif col == "indicator_id" and ind_ids and not ev_ids:
                     cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" = ANY(%s::uuid[])', (ind_ids,))
                 elif col == "complaint_id":
                     cur.execute(f'DELETE FROM "{tbl}" WHERE "{col}" = %s', (comp_id,))
 
             if ind_ids:
                 cur.execute("DELETE FROM risk_assessments WHERE indicator_id = ANY(%s::uuid[])", (ind_ids,))
-                cur.execute("DELETE FROM evidence_vault WHERE indicator_id = ANY(%s::uuid[])", (ind_ids,))
-                cur.execute("DELETE FROM indicators WHERE complaint_id = %s", (comp_id,))
 
-            cur.execute("DELETE FROM complaints WHERE id = %s", (comp_id,))
+            if ev_ids:
+                # Preserve immutable evidence_vault & referenced indicator rows so prev_record_hash chain stays INTACT
+                archived_for_chain = True
+                cur.execute(
+                    "UPDATE indicators SET correlation_status = 'Archived' WHERE complaint_id = %s",
+                    (comp_id,),
+                )
+                cur.execute(
+                    """
+                    UPDATE complaints
+                    SET is_archived = TRUE,
+                        archived_at = NOW(),
+                        raw_narrative = '[REDACTED_DELETED_COMPLAINT]',
+                        suspect_details = ''
+                    WHERE id = %s
+                    """,
+                    (comp_id,),
+                )
+            else:
+                if ind_ids:
+                    cur.execute("DELETE FROM indicators WHERE complaint_id = %s", (comp_id,))
+                cur.execute("DELETE FROM complaints WHERE id = %s", (comp_id,))
 
             cur.execute(
                 """
@@ -1950,9 +2025,11 @@ def delete_complaint(
                     json.dumps({
                         "ncrp_complaint_id": ncrp_complaint_id,
                         "source_file": comp.get("source_file"),
-                        "indicators_deleted": len(ind_ids),
+                        "indicators_affected": len(ind_ids),
                         "assessments_deleted": len(assess_ids),
-                        "evidence_deleted": len(ev_ids),
+                        "evidence_preserved_for_chain": len(ev_ids),
+                        "archived_for_chain_integrity": archived_for_chain,
+                        "role": current_user["role"],
                     }),
                 ),
             )
@@ -1960,26 +2037,18 @@ def delete_complaint(
     finally:
         conn.close()
 
-    removed_files = 0
-    evidence_root = EVIDENCE_DIR.resolve()
-    for fp in files_to_remove:
-        try:
-            candidate = safe_resolve_under_dir(evidence_root, os.path.basename(fp))
-        except HTTPException:
-            continue
-        if candidate.is_file():
-            try:
-                candidate.unlink()
-                removed_files += 1
-            except OSError:
-                pass
-
     return {
         "status": "ok",
         "deleted_complaint_id": ncrp_complaint_id,
-        "indicators_deleted": len(ind_ids),
+        "archived_for_chain_integrity": archived_for_chain,
+        "indicators_deleted": 0 if archived_for_chain else len(ind_ids),
         "assessments_deleted": len(assess_ids),
-        "evidence_deleted": len(ev_ids),
-        "files_removed": removed_files,
-        "message": f"Deleted complaint {ncrp_complaint_id} ({len(ind_ids)} indicators, {len(assess_ids)} assessments, {removed_files} files).",
+        "evidence_deleted": 0,
+        "evidence_preserved_for_chain": len(ev_ids),
+        "files_removed": len(files_to_remove),
+        "message": (
+            f"Archived & redacted complaint {ncrp_complaint_id} while preserving {len(ev_ids)} hash-chained evidence record(s)."
+            if archived_for_chain
+            else f"Deleted complaint {ncrp_complaint_id} ({len(ind_ids)} indicators, {len(assess_ids)} assessments)."
+        ),
     }

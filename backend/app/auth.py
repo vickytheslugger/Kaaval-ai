@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from backend.app.cache.redis_client import get_redis_client
 
-load_dotenv()
+load_dotenv(encoding="utf-8-sig")
 
 TOKEN_TTL_SECONDS = int(os.getenv("KAAVAL_TOKEN_TTL_SECONDS", "43200"))  # 12 hours
 MIN_SECRET_LENGTH = 32

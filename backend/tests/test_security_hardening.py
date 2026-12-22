@@ -482,6 +482,52 @@ class TestSecurityHardening(unittest.TestCase):
         self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND", collector_src)
         self.assertIn("pinned_http_fetch", collector_src)
 
+    def test_e1_qa_remediation_security_and_chain_regressions(self) -> None:
+        from fastapi import UploadFile
+        import io
+        from unittest.mock import MagicMock
+        from backend.app.main import _escape_spreadsheet_cell
+
+        # 1. Trailing-dot SSRF bypass blocked
+        for bad_trailing in ("http://127.0.0.1./", "http://localhost./", "http://169.254.169.254./latest/"):
+            with self.assertRaises(ssrf_guard.SSRFBlockedError):
+                ssrf_guard.resolve_and_pin_url(bad_trailing)
+
+        # 2. Public /api/auth/roles requires authentication
+        self.assertEqual(self.client.get("/api/auth/roles").status_code, 401)
+
+        # 3. CWE-1236 formula injection escaping
+        self.assertEqual(_escape_spreadsheet_cell("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0")
+        self.assertEqual(_escape_spreadsheet_cell("+1+1"), "'+1+1")
+        self.assertEqual(_escape_spreadsheet_cell("benign.example"), "benign.example")
+
+        # 4. NUL bytes beyond offset 8192 rejected by upload validator
+        payload = (b"col1,col2\n" * 950) + b"\x00" + b"trailing\n"
+        up = UploadFile(filename="late_nul.csv", file=io.BytesIO(payload))
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(security.read_and_validate_upload(up, {".csv"}))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # 5. Strict rules.yaml schema validation rejects invalid thresholds/weights
+        tok_admin = self._login("admin_ccw", self.admin_pw).json()["access_token"]
+        h_admin = {"Authorization": f"Bearer {tok_admin}"}
+        with patch("backend.app.auth.get_redis_client", return_value=None), \
+             patch("backend.app.security.get_redis_client", return_value=None):
+            bad_yaml = "thresholds:\n  low_max: 80\n  medium_max: 50\n  high_max: 75\n"
+            r_bad = self.client.post("/api/rules", json={"raw_yaml": bad_yaml}, headers=h_admin)
+            self.assertEqual(r_bad.status_code, 400)
+
+        # 6. Redis SlidingWindowRateLimiter removes rejected request timestamp (zrem)
+        fake_pipe = MagicMock()
+        fake_pipe.execute.return_value = [0, 1, 11, True]
+        fake_redis = MagicMock()
+        fake_redis.pipeline.return_value = fake_pipe
+        limiter = security.SlidingWindowRateLimiter()
+        with patch("backend.app.security.get_redis_client", return_value=fake_redis):
+            allowed, _ = limiter.check("bucket:1.2.3.4", max_requests=10, window_seconds=60)
+        self.assertFalse(allowed)
+        self.assertTrue(fake_redis.zrem.called)
+
 
 if __name__ == "__main__":
     unittest.main()

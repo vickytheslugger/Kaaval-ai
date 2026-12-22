@@ -9,7 +9,9 @@ from typing import Dict, Any, List, Tuple, Optional
 from backend.app.agents.correlator import correlate_infrastructure_and_redirects
 from backend.app.agents.local_ai import classify_with_local_ollama
 from backend.app.scoring.payment_intel import (
+    MERCHANT_VPA_PREFIXES,
     RECOGNISED_PAYMENT_GATEWAYS,
+    _apex_host,
     extract_payment_intelligence,
 )
 
@@ -105,12 +107,6 @@ def load_rules(rules_path: Optional[Path | str] = None) -> Dict[str, Any]:
 
 def _has_any_pattern(text: str, patterns: List[str]) -> bool:
     return any(re.search(p, text, re.IGNORECASE) for p in patterns)
-
-def _apex_host(url_or_host: str | None) -> str:
-    if not url_or_host:
-        return ""
-    h = urlparse(url_or_host).hostname if "://" in url_or_host else url_or_host
-    return (h or "").lower().removeprefix("www.")
 
 def _level_from_pct(pct: float, thresholds: Dict[str, float]) -> str:
     if pct < thresholds["low_max"]:
@@ -709,7 +705,17 @@ def score_payment_risk(
     multi_upi_same_complaint = bool(corr_sig.get("multi_upi_same_complaint"))
 
     combined_claim_text = f"{d_low} {page_title} {visible_text} {narrative}".lower()
-    is_gambling = bool(re.search(r"\b(?:casino|betting|gambling|rummy|aviator|slot\d*)\b", combined_claim_text))
+    page_and_domain_text = f"{d_low} {page_title} {visible_text}".lower()
+    has_gambling_advisory = bool(
+        re.search(
+            r"\b(?:beware\s+of|avoid|stay\s+safe|warning|advisory|awareness|cyber\s+safety|report\s+(?:illegal|online)\s+(?:gambling|betting)|scam\s+alert)\b",
+            page_and_domain_text,
+        )
+    )
+    is_gambling = bool(
+        not has_gambling_advisory
+        and re.search(r"\b(?:casino|betting|gambling|rummy|aviator|slot\d*)\b", page_and_domain_text)
+    )
     is_commercial_or_institutional = bool(
         re.search(
             r"\b(?:bank|sbi|hdfc|icici|axis|kyc|government|gov|police|tangedco|eb\s+bill|courier|bluedart|fedex|amazon|flipkart|loan|lending|zerodha|trading|shop|store|order|registration|activation|verification|fee)\b",
@@ -718,11 +724,24 @@ def score_payment_risk(
     )
     has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
 
+    verified_merchant_qr_vpas = {
+        r["extracted_vpa"].lower()
+        for r in qr_summary.get("records", [])
+        if r.get("qr_type") == "UPI QR"
+        and (r.get("upi_details") or {}).get("is_merchant_qr")
+        and r.get("extracted_vpa")
+    }
     brand_stem = d_low.split(".")[0].replace("-", "")
-    mismatched_vpas = [
-        v for v in upi_vpas
-        if not (brand_stem and len(brand_stem) >= 3 and brand_stem in v.split("@", 1)[0].replace(".", "").replace("_", ""))
-    ]
+    mismatched_vpas = []
+    for v in upi_vpas:
+        v_low = v.lower()
+        if v_low in verified_merchant_qr_vpas:
+            continue
+        local = v_low.split("@", 1)[0]
+        if any(local.startswith(pfx) for pfx in MERCHANT_VPA_PREFIXES) and gateway_status == "Recognised":
+            continue
+        if not (brand_stem and len(brand_stem) >= 3 and brand_stem in local.replace(".", "").replace("_", "")):
+            mismatched_vpas.append(v)
 
     # Standard multi-tenant hosted gateways are NOT domain mismatches unless brand/beneficiary itself mismatches
     standard_gw_hosts = tuple(
@@ -770,15 +789,16 @@ def score_payment_risk(
             elif rid == "PAY_08":
                 is_applicable = bool(site_online or gateway_status != "Not Identified" or payment_qr_embedded)
             elif rid == "PAY_09":
-                is_applicable = bool(gateway_domain or gateway_status == "Recognised")
+                is_applicable = bool(gateway_domain and not is_standard_gw_host)
             elif rid == "PAY_10":
                 is_applicable = bool(external_payment_domains or elems.get("form_actions") or elems.get("iframe_urls"))
             elif rid == "PAY_13":
-                # Only applicable for payment QRs, or unreadable/unknown QRs explicitly placed on a payment page
+                # Only applicable for payment QRs, or unreadable/unknown QRs when NOT backed by a recognised gateway
                 is_applicable = bool(
                     payment_qr_embedded
                     or (
-                        (qr_summary["unreadable_qr_count"] > 0 or qr_summary["unknown_qr_count"] > 0)
+                        gateway_status != "Recognised"
+                        and (qr_summary["unreadable_qr_count"] > 0 or qr_summary["unknown_qr_count"] > 0)
                         and (elems.get("payment_page") or re.search(r"\b(?:scan\s+(?:and|to)\s+pay|pay\s+via\s+qr)\b", combined_claim_text))
                     )
                 )

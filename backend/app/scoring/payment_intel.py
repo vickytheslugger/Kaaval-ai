@@ -146,15 +146,33 @@ _EVM_ADDR_RE = re.compile(r"\b(0x[a-fA-F0-9]{40})\b")
 _TRON_ADDR_RE = re.compile(r"\b(T[1-9A-HJ-NP-Za-km-z]{33})\b")
 
 
+_NON_VPA_HANDLES = frozenset({
+    "localhost", "bastion", "local", "internal", "localdomain", "lan",
+    "home", "corp", "docker", "postgres", "redis", "ollama", "server",
+    "example", "invalid", "test", "admin", "ubuntu",
+})
+
+
+def _deobfuscate_urls(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"hxxps://", "https://", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"hxxp://", "http://", cleaned, flags=re.IGNORECASE)
+    return cleaned.replace("[.]", ".").replace("(.)", ".").replace("[dot]", ".")
+
+
 def _apex_host(url_or_host: Optional[str]) -> str:
     if not url_or_host:
         return ""
-    u = url_or_host.strip()
+    u = _deobfuscate_urls(url_or_host.strip())
     if "://" in u:
-        h = urlparse(u).hostname or ""
+        try:
+            h = urlparse(u).hostname or ""
+        except ValueError:
+            h = u.split("://", 1)[-1].split("/")[0].split(":")[0]
     else:
         h = u.split("/")[0].split(":")[0]
-    return h.lower().removeprefix("www.")
+    return h.rstrip(".").lower().removeprefix("www.")
 
 
 def _domain_matches(host: str, candidate: str) -> bool:
@@ -163,15 +181,18 @@ def _domain_matches(host: str, candidate: str) -> bool:
     return h == c or h.endswith("." + c)
 
 
-def is_valid_upi_vpa(vpa: Optional[str]) -> bool:
+def is_valid_upi_vpa(vpa: Optional[str], require_known_handle: bool = False) -> bool:
     if not vpa:
         return False
     s = unquote(vpa).strip()
     if not _VPA_STRICT_RE.fullmatch(s):
         return False
     _, handle = s.split("@", 1)
+    h_low = handle.lower()
     # Reject obvious email-like or non-VPA strings unless handle has letters
-    if not re.search(r"[a-zA-Z]", handle):
+    if not re.search(r"[a-zA-Z]", handle) or h_low in _NON_VPA_HANDLES:
+        return False
+    if require_known_handle and h_low not in KNOWN_UPI_PSP_HANDLES:
         return False
     return True
 
@@ -766,18 +787,19 @@ def extract_payment_intelligence(
         preclassified=elems.get("qr_classifications"),
     )
 
-    page_text = visible_text or ""
+    page_text = _deobfuscate_urls(visible_text or "")
+    clean_narrative = _deobfuscate_urls(narrative or "")
     combined_page_and_qr = " ".join([
         page_text,
         " ".join(r.get("raw_payload") or "" for r in qr_summary["records"]),
     ])
-    combined_all_text = " ".join([combined_page_and_qr, narrative or ""])
+    combined_all_text = " ".join([combined_page_and_qr, clean_narrative])
     low_page = page_text.lower()
     low_all = combined_all_text.lower()
 
     # Extract & deduplicate identifiers
     page_vpas, page_vpa_raw_cnt = _extract_vpas_from_text(combined_page_and_qr)
-    narr_vpas, narr_vpa_raw_cnt = _extract_vpas_from_text(narrative or "")
+    narr_vpas, narr_vpa_raw_cnt = _extract_vpas_from_text(clean_narrative)
     qr_vpas = qr_summary["extracted_vpas"]
     all_vpas = list(dict.fromkeys(qr_vpas + page_vpas + narr_vpas))
     vpa_raw_occurrences = len(qr_vpas) + page_vpa_raw_cnt + narr_vpa_raw_cnt
@@ -865,8 +887,10 @@ def extract_payment_intelligence(
     has_upi_qr = qr_summary["upi_qr_count"] > 0
     has_other_payment_qr = qr_summary["other_payment_qr_count"] > 0
     has_payment_qr = has_upi_qr or has_other_payment_qr
+    upi_text_re = r"\b(?:upi|vpa|bhim|gpay|google\s+pay|phonepe\s+(?:upi|qr|app|id|vpa)|paytm\s+(?:upi|qr|vpa)|upi\s+id|collect\s+request)\b"
     has_upi_text = bool(
-        re.search(r"\b(?:upi|vpa|bhim|gpay|google\s+pay|phonepe|paytm\s+upi|upi\s+id|collect\s+request)\b", low_all)
+        re.search(upi_text_re, combined_page_and_qr.lower())
+        or (not has_cards and not has_net_banking and re.search(upi_text_re, clean_narrative.lower()))
     )
     # UPI is ONLY detected when UPI QR, valid extracted VPA, or explicit UPI text exists — NEVER from non-UPI/unreadable QRs!
     has_upi = bool(has_upi_qr or all_vpas or has_upi_text)
@@ -989,7 +1013,10 @@ def extract_payment_intelligence(
     # External payment form / link domains (for PAY_06 / PAY_09 / PAY_10)
     external_payment_domains: List[str] = []
     for u in payment_links + form_actions + iframe_urls:
-        h = _apex_host(u)
+        u_clean = u.strip()
+        if "://" in u_clean and not u_clean.lower().startswith(("http://", "https://")):
+            continue
+        h = _apex_host(u_clean)
         if not h or _domain_matches(h, d_low):
             continue
         is_recognised_gw = any(
@@ -1013,12 +1040,20 @@ def extract_payment_intelligence(
                 redirect_payment_domains.append(h)
     redirect_payment_domains = list(dict.fromkeys(redirect_payment_domains))
 
-    # Combined deduplicated payment identifiers for PAY_05 / PAY_15
+    # Combined deduplicated payment identifiers for PAY_05 / PAY_15 (true rotation across prior history)
     all_distinct_account_ids = list(dict.fromkeys(all_vpas + [f"ACC_{a}" for a in bank_accounts] + crypto_addresses))
+    current_ids_norm = {x.lower() for x in all_distinct_account_ids}
     prior_ids_norm = list(dict.fromkeys(x.lower().strip() for x in (prior_payment_identifiers or []) if x))
+    prior_ids_set = set(prior_ids_norm)
     combined_across_history = list(dict.fromkeys(
         [x.lower() for x in all_distinct_account_ids] + prior_ids_norm
     ))
+    identifier_rotated = bool(
+        len(combined_across_history) >= 2
+        and prior_ids_set
+        and current_ids_norm
+        and (prior_ids_set - current_ids_norm)
+    )
 
     traditional_rail_present = any(
         m in modes for m in ("UPI", "UPI QR", "Bank Transfer", "IMPS/NEFT/RTGS", "Debit/Credit Card", "Net Banking", "Payment Gateway", "Wallet")
@@ -1056,7 +1091,7 @@ def extract_payment_intelligence(
         "external_payment_domains": external_payment_domains,
         "redirect_payment_domains": redirect_payment_domains,
         "flagged_mule_links": list(dict.fromkeys(flagged_mule_links or [])),
-        "repeated_identifier_changes": len(combined_across_history) >= 2 and bool(prior_ids_norm),
+        "repeated_identifier_changes": identifier_rotated,
         "identifiers": {
             "upi_vpas": all_vpas,
             "bank_accounts": bank_accounts,

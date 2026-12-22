@@ -189,7 +189,7 @@ def validate_url_syntax(raw_url: str) -> Tuple[str, str, int, str]:
     if effective_port not in _get_allowed_ports():
         raise SSRFBlockedError(f"Blocked destination port: {effective_port}")
 
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
     if not host or "%" in host:
         raise SSRFBlockedError("Malformed URL: missing host or IPv6 zone ID not allowed")
 

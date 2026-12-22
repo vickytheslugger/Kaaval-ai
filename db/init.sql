@@ -7,6 +7,8 @@ CREATE TABLE complaints (
     raw_narrative TEXT NOT NULL,
     suspect_details TEXT,
     source_file VARCHAR(255),
+    is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+    archived_at TIMESTAMPTZ,
     ingested_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -57,7 +59,7 @@ CREATE INDEX idx_txn_sender ON transactions(sender_account);
 -- 5. Hash-Chained Evidence Vault & Domain Intel (Req d, e, n)
 CREATE TABLE evidence_vault (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    indicator_id UUID REFERENCES indicators(id) ON DELETE CASCADE,
+    indicator_id UUID REFERENCES indicators(id) ON DELETE RESTRICT,
     original_url TEXT NOT NULL,
     final_url TEXT,
     http_status INTEGER,

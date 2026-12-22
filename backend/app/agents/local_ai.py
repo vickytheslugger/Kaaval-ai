@@ -252,9 +252,16 @@ def classify_with_local_ollama(
     )
 
     try:
+        schema = LLMClassificationSchema.model_json_schema()
+        if valid_categories:
+            props = schema.get("properties") or {}
+            if "website_type" in props:
+                props["website_type"]["enum"] = list(valid_categories)
+            if "fraud_type" in props:
+                props["fraud_type"]["enum"] = list(valid_categories)
         raw_obj = _post_ollama_chat_with_retry(
             messages=[{"role": "user", "content": prompt}],
-            json_schema=LLMClassificationSchema.model_json_schema(),
+            json_schema=schema,
             timeout_seconds=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "20.0")),
         )
         parsed = LLMClassificationSchema.model_validate(raw_obj)

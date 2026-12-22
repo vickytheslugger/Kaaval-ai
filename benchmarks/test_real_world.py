@@ -1,9 +1,10 @@
+import os
 import time
 from urllib.parse import urlparse
 import httpx
 import pandas as pd
 
-ZONE_A = "http://127.0.0.1:8000"
+ZONE_A = os.getenv("ZONE_A_URL", "http://127.0.0.1:8000")
 
 def fetch_live_phishing_urls(limit: int = 5) -> list[str]:
     seen_domains = set()
@@ -35,52 +36,70 @@ def main():
     for i, u in enumerate(live_phish, 1):
         print(f"  [{i}] {u}")
 
-    rows = []
-    scam_templates = [
-        ("EN", "Received SMS claiming my bank KYC expired and asking me to verify on {url}. Money Rs 18500 debited after login.", "Unknown caller +91-9876543210"),
-        ("TA", "வங்கி KYC உடனே அப்டேட் செய்ய {url} லிங்கை கிளிக் செய்ய சொன்னார்கள். ரூ 24000 போய்விட்டது.", "WhatsApp +91-9123456789"),
-        ("TANGLISH", "Bro Telegram la part-time YouTube like task nu solli {url} open panna sonnanga, Rs 5000 UPI anupinen return varala.", "Telegram @task_admin_pay"),
-        ("EN", "Caller impersonating TRAI/Police threatened Digital Arrest and sent verification form link {url}.", "Skype ID: cyber_officer_hq"),
-        ("TANGLISH", "Courier delivery hold aagiduchu nu SMS vanthuchu, {url} la Rs 10 pay panna sonnanga, card details eduthutanga.", "SMS sender VM-BLUDRT"),
-    ]
-    for idx, u in enumerate(live_phish):
-        lang, tmpl, susp = scam_templates[idx % len(scam_templates)]
-        rows.append({
-            "Acknowledgement_No": f"REAL_PHISH_2026_{idx+1:02d}",
-            "Language": lang,
-            "Crime_Additional_Information": tmpl.format(url=u),
-            "Suspect_Details": susp,
-            "expected_malicious": True,
-        })
-
-    benign_sites = [
-        ("EN", "I checked my electricity bill status on https://www.tangedco.org successfully."),
-        ("EN", "Visited https://www.tnpolice.gov.in to read cyber safety guidelines."),
-        ("EN", "Logged into https://www.zoho.com for official business mail."),
-        ("TA", "ரயில் டிக்கெட் முன்பதிவு செய்ய https://www.irctc.co.in இணையதளத்தை பயன்படுத்தினேன்."),
-        ("TANGLISH", "Official bank portal https://www.sbi.co.in la than balance check pannen."),
-    ]
-    for idx, (lang, narr) in enumerate(benign_sites):
-        rows.append({
-            "Acknowledgement_No": f"REAL_BENIGN_2026_{idx+1:02d}",
-            "Language": lang,
-            "Crime_Additional_Information": narr,
-            "Suspect_Details": "",
-            "expected_malicious": False,
-        })
-
-    df = pd.DataFrame(rows)
     csv_path = "datasets/real_world_audit_batch.csv"
-    df[["Acknowledgement_No", "Language", "Crime_Additional_Information", "Suspect_Details"]].to_csv(
-        csv_path, index=False, encoding="utf-8"
-    )
+    if not live_phish:
+        print("Live phishing feeds unreachable; preserving existing datasets/real_world_audit_batch.csv without overwriting.")
+        df_existing = pd.read_csv(csv_path)
+        rows = df_existing.to_dict("records")
+        for r in rows:
+            r["expected_malicious"] = not str(r.get("Acknowledgement_No", "")).startswith("REAL_BENIGN")
+    else:
+        rows = []
+        scam_templates = [
+            ("EN", "Received SMS claiming my bank KYC expired and asking me to verify on {url}. Money Rs 18500 debited after login.", "Unknown caller +91-9876543210"),
+            ("TA", "வங்கி KYC உடனே அப்டேட் செய்ய {url} லிங்கை கிளிக் செய்ய சொன்னார்கள். ரூ 24000 போய்விட்டது.", "WhatsApp +91-9123456789"),
+            ("TANGLISH", "Bro Telegram la part-time YouTube like task nu solli {url} open panna sonnanga, Rs 5000 UPI anupinen return varala.", "Telegram @task_admin_pay"),
+            ("EN", "Caller impersonating TRAI/Police threatened Digital Arrest and sent verification form link {url}.", "Skype ID: cyber_officer_hq"),
+            ("TANGLISH", "Courier delivery hold aagiduchu nu SMS vanthuchu, {url} la Rs 10 pay panna sonnanga, card details eduthutanga.", "SMS sender VM-BLUDRT"),
+        ]
+        for idx, u in enumerate(live_phish):
+            lang, tmpl, susp = scam_templates[idx % len(scam_templates)]
+            rows.append({
+                "Acknowledgement_No": f"REAL_PHISH_2026_{idx+1:02d}",
+                "Language": lang,
+                "Crime_Additional_Information": tmpl.format(url=u),
+                "Suspect_Details": susp,
+                "expected_malicious": True,
+            })
+
+        benign_sites = [
+            ("EN", "I checked my electricity bill status on https://www.tangedco.org successfully."),
+            ("EN", "Visited https://www.tnpolice.gov.in to read cyber safety guidelines."),
+            ("EN", "Logged into https://www.zoho.com for official business mail."),
+            ("TA", "ரயில் டிக்கெட் முன்பதிவு செய்ய https://www.irctc.co.in இணையதளத்தை பயன்படுத்தினேன்."),
+            ("TANGLISH", "Official bank portal https://www.sbi.co.in la than balance check pannen."),
+        ]
+        for idx, (lang, narr) in enumerate(benign_sites):
+            rows.append({
+                "Acknowledgement_No": f"REAL_BENIGN_2026_{idx+1:02d}",
+                "Language": lang,
+                "Crime_Additional_Information": narr,
+                "Suspect_Details": "",
+                "expected_malicious": False,
+            })
+
+        df = pd.DataFrame(rows)
+        df[["Acknowledgement_No", "Language", "Crime_Additional_Information", "Suspect_Details"]].to_csv(
+            csv_path, index=False, encoding="utf-8"
+        )
+
+    username = os.getenv("KAAVAL_BENCHMARK_USERNAME", "").strip()
+    password = os.getenv("KAAVAL_BENCHMARK_PASSWORD", "")
+    if not username or not password:
+        raise RuntimeError(
+            "Set KAAVAL_BENCHMARK_USERNAME and KAAVAL_BENCHMARK_PASSWORD env vars to run authenticated benchmarks."
+        )
 
     print("\n1. Ingesting 10 real-world complaints (Regex + Ollama qwen3.5:4b)...")
     t0 = time.perf_counter()
     with httpx.Client(timeout=240.0) as client:
+        login_res = client.post(f"{ZONE_A}/api/auth/login", json={"username": username, "password": password})
+        login_res.raise_for_status()
+        hdrs = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
         with open(csv_path, "rb") as f:
             ing = client.post(
                 f"{ZONE_A}/api/ingest/ncrp?use_llm=true",
+                headers=hdrs,
                 files={"file": ("real_world_audit_batch.csv", f, "text/csv")},
             ).json()
         ingest_s = time.perf_counter() - t0
@@ -90,13 +109,13 @@ def main():
 
         print("\n2. Running LIVE Zone B Playwright + WHOIS + DNS + SSL + Dual Risk Scoring...")
         t1 = time.perf_counter()
-        client.post(f"{ZONE_A}/api/pipeline/run").raise_for_status()
+        client.post(f"{ZONE_A}/api/pipeline/run", headers=hdrs).raise_for_status()
         pipe_s = time.perf_counter() - t1
 
-        all_assessments = client.get(f"{ZONE_A}/api/assessments").json()
+        all_assessments = client.get(f"{ZONE_A}/api/assessments", headers=hdrs).json()
         expected_by_cid = {r["Acknowledgement_No"]: r["expected_malicious"] for r in rows}
         real_rows = [a for a in all_assessments if a.get("ncrp_complaint_id") in expected_by_cid]
-        detailed = [client.get(f"{ZONE_A}/api/assessments/{a['id']}").json() for a in real_rows]
+        detailed = [client.get(f"{ZONE_A}/api/assessments/{a['id']}", headers=hdrs).json() for a in real_rows]
 
     tp = fp = tn = fn = online_cnt = 0
     print("\n" + "=" * 116)

@@ -92,6 +92,7 @@ def build_fraud_ring_graph(
                 """
                 SELECT id, ncrp_complaint_id, source_file, ingested_at
                 FROM complaints
+                WHERE COALESCE(is_archived, FALSE) = FALSE
                 ORDER BY ingested_at DESC
                 """
             )
@@ -103,7 +104,8 @@ def build_fraud_ring_graph(
                        LOWER(i.normalized_value) AS norm_val, i.correlation_status
                 FROM indicators i
                 JOIN complaints c ON c.id = i.complaint_id
-                WHERE i.indicator_type IN ('domain', 'upi_id', 'phone', 'bank_acc')
+                WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                  AND i.indicator_type IN ('domain', 'upi_id', 'phone', 'bank_acc')
                 """
             )
             indicators = cur.fetchall()
@@ -119,8 +121,10 @@ def build_fraud_ring_graph(
                     r.ai_fraud_type
                 FROM evidence_vault e
                 JOIN indicators i ON i.id = e.indicator_id
+                JOIN complaints c ON c.id = i.complaint_id
                 LEFT JOIN risk_assessments r ON r.evidence_id = e.id
-                WHERE i.indicator_type = 'domain'
+                WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                  AND i.indicator_type = 'domain'
                 ORDER BY LOWER(i.normalized_value), e.captured_at DESC
                 """
             )

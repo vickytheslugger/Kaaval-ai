@@ -8,7 +8,7 @@ from typing import Any, Dict, Optional
 import redis
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(encoding="utf-8-sig")
 
 logger = logging.getLogger("kaaval.redis")
 

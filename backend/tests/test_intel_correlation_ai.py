@@ -80,7 +80,7 @@ class _MockIntelCursor:
             self._all = list(self.db.url_rows)
         elif "FROM evidence_vault e" in s and "ORDER BY LOWER(i.normalized_value)" in s:
             self._all = list(self.db.evidence_rows)
-        elif "FROM complaints ORDER BY ingested_at" in s:
+        elif "FROM complaints" in s and "ORDER BY ingested_at" in s:
             self._all = list(self.db.complaints)
         elif "SELECT c.ncrp_complaint_id, i.id AS indicator_id, i.indicator_type" in s:
             self._all = list(self.db.indicator_rows)
@@ -468,6 +468,33 @@ class TestIntelCorrelationAndLocalAI(unittest.TestCase):
         self.assertEqual(assessment["agent_trace"][0]["details"]["language"], "Tamil")
         self.assertTrue(assessment["agent_trace"][0]["details"]["ai_fallback_used"])
         self.assertEqual(assessment["errors"], [])
+
+    def test_d3_classification_schema_constrains_enum_categories(self) -> None:
+        from backend.app.agents import local_ai
+
+        captured_schemas = []
+
+        def fake_post(messages, json_schema, **kwargs):
+            captured_schemas.append(json_schema)
+            return {
+                "website_type": "Phishing website",
+                "fraud_type": "Phishing website",
+                "confidence": 0.88,
+                "uncertainty_reason": "",
+            }
+
+        cats = ["Phishing website", "Benign/legitimate website", "Suspicious website - category undetermined"]
+        with patch.object(local_ai, "_post_ollama_chat_with_retry", side_effect=fake_post):
+            res = local_ai.classify_with_local_ollama(
+                domain="fake-kyc.xyz",
+                narrative="Verify KYC",
+                page_title="Bank KYC",
+                visible_text="Enter OTP",
+                valid_categories=cats,
+            )
+        self.assertTrue(res["ai_used"])
+        self.assertEqual(captured_schemas[0]["properties"]["website_type"]["enum"], cats)
+        self.assertEqual(captured_schemas[0]["properties"]["fraud_type"]["enum"], cats)
 
 
 if __name__ == "__main__":

@@ -211,11 +211,11 @@ class _InMemoryCursor:
             self._one = {"cnt": len(self.db.indicators)}
             return
 
-        if "FROM indicators WHERE indicator_type = 'domain' GROUP BY normalized_value" in norm:
+        if "FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE i.indicator_type = 'domain'" in norm and "GROUP BY" in norm:
             self._one = {"cnt": sum(1 for v in self.db.indicators.values() if v.get("correlation_status") in ("Correlated", "Previously Reported", "Syndicate"))}
             return
 
-        if "FROM indicators WHERE indicator_type = 'domain'" in norm:
+        if "SELECT DISTINCT i.normalized_value FROM indicators i" in norm:
             self._one = {"cnt": len({v["normalized_value"] for v in self.db.indicators.values() if v.get("indicator_type") == "domain"})}
             return
 
@@ -223,7 +223,7 @@ class _InMemoryCursor:
             self._one = {"cnt": 1}
             return
 
-        if norm.startswith("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE risk_level"):
+        if "risk_level IN ('Critical', 'High')" in norm:
             self._one = {"cnt": sum(1 for a in self.db.assessments.values() if a.get("risk_level") in ("Critical", "High"))}
             return
 
@@ -251,9 +251,11 @@ class _InMemoryCursor:
             self._one = {"cnt": 0}
             return
 
-        if "FROM complaints c LEFT JOIN indicators i ON i.complaint_id = c.id GROUP BY c.id" in norm:
+        if "FROM complaints c LEFT JOIN indicators i ON i.complaint_id = c.id" in norm:
             rows = []
             for cid, c in self.db.complaints.items():
+                if c.get("is_archived"):
+                    continue
                 inds = [v for v in self.db.indicators.values() if str(v.get("complaint_id")) == cid]
                 doms = [v["normalized_value"] for v in inds if v.get("indicator_type") == "domain"]
                 assm = next((a for a in self.db.assessments.values() if str(a["indicator_id"]) in [str(k) for k, v in self.db.indicators.items() if str(v.get("complaint_id")) == cid]), None)
@@ -275,6 +277,53 @@ class _InMemoryCursor:
             self._many = rows
             return
 
+        if "SELECT id, ncrp_complaint_id, source_file FROM complaints" in norm:
+            cid_target = str(params[0])
+            for cid, c in self.db.complaints.items():
+                if c.get("ncrp_complaint_id") == cid_target and not c.get("is_archived"):
+                    self._one = {"id": cid, "ncrp_complaint_id": c["ncrp_complaint_id"], "source_file": "letter.txt"}
+                    return
+            return
+
+        if "SELECT id FROM indicators WHERE complaint_id = %s" in norm:
+            cid = str(params[0])
+            self._many = [{"id": k} for k, v in self.db.indicators.items() if str(v.get("complaint_id")) == cid]
+            return
+
+        if "SELECT id, indicator_id, screenshot_path, html_path FROM evidence_vault WHERE indicator_id = ANY" in norm:
+            target_inds = {str(x) for x in (params[0] or [])}
+            self._many = [copy.deepcopy(e) for e in self.db.evidence_rows if str(e.get("indicator_id")) in target_inds]
+            return
+
+        if "SELECT id FROM risk_assessments WHERE indicator_id = ANY" in norm:
+            target_inds = {str(x) for x in (params[0] or [])}
+            self._many = [{"id": aid} for aid, a in self.db.assessments.items() if str(a.get("indicator_id")) in target_inds]
+            return
+
+        if "FROM information_schema.columns" in norm:
+            self._many = []
+            return
+
+        if norm.startswith("DELETE FROM risk_assessments WHERE indicator_id = ANY"):
+            target_inds = {str(x) for x in (params[0] or [])}
+            for aid in [k for k, a in self.db.assessments.items() if str(a.get("indicator_id")) in target_inds]:
+                self.db.assessments.pop(aid, None)
+            return
+
+        if norm.startswith("UPDATE indicators SET correlation_status = 'Archived'"):
+            cid = str(params[0])
+            for k, v in self.db.indicators.items():
+                if str(v.get("complaint_id")) == cid:
+                    v["correlation_status"] = "Archived"
+            return
+
+        if norm.startswith("UPDATE complaints SET is_archived = TRUE"):
+            cid = str(params[0])
+            if cid in self.db.complaints:
+                self.db.complaints[cid]["is_archived"] = True
+                self.db.complaints[cid]["raw_narrative"] = "[REDACTED_DELETED_COMPLAINT]"
+            return
+
         if "SELECT c.ncrp_complaint_id, i.indicator_type, i.normalized_value, i.correlation_status, i.first_seen FROM indicators i" in norm:
             self._many = [
                 {
@@ -293,6 +342,8 @@ class _InMemoryCursor:
             for aid, r in self.db.assessments.items():
                 ind = self.db.indicators.get(str(r["indicator_id"]), {})
                 comp = self.db.complaints.get(str(ind.get("complaint_id")), {})
+                if comp.get("is_archived"):
+                    continue
                 ev = next((e for e in self.db.evidence_rows if str(e["id"]) == str(r.get("evidence_id"))), {})
                 rows.append({
                     "id": aid,
@@ -882,6 +933,40 @@ class EvidenceVerificationNoticesTests(unittest.TestCase):
                 self.assertEqual(det["threat_intel"]["status"], "Reported")
                 self.assertEqual(len(det["linked_indicators"]), 2)
                 self.assertIn("custody_disclaimer", det)
+
+    def test_f_delete_complaint_preserves_hash_chain_integrity(self) -> None:
+        hdrs = self._tokens()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            db, aid, _, _, ev_dir, _ = self._seed_case(tmp_root)
+
+            # Chain currently has 2 records (capture + failed access)
+            pre = verify_evidence_vault_integrity(db, evidence_dir=ev_dir, base_dir=tmp_root)
+            self.assertEqual(pre["chain_integrity"], "INTACT")
+            self.assertEqual(pre["total_vault_records"], 2)
+
+            with patch.dict(os.environ, self.auth_env, clear=False), \
+                 patch("backend.app.auth.get_redis_client", return_value=None), \
+                 patch("backend.app.security.get_redis_client", return_value=None), \
+                 patch("backend.app.main.get_db_conn", side_effect=lambda: db), \
+                 patch("backend.app.security.get_db_conn", side_effect=lambda: db):
+                r_del = self.client.delete("/api/complaints/NCRP-TN-2026-4410", headers=hdrs["admin_ccw"])
+                self.assertEqual(r_del.status_code, 200)
+                body = r_del.json()
+                self.assertTrue(body["archived_for_chain_integrity"])
+                self.assertEqual(body["evidence_preserved_for_chain"], 2)
+                self.assertEqual(body["evidence_deleted"], 0)
+
+                # Deleted complaint disappears from active listings & second delete returns 404
+                self.assertEqual(self.client.get("/api/complaints", headers=hdrs["analyst_ccw"]).json(), [])
+                self.assertEqual(self.client.get("/api/assessments", headers=hdrs["analyst_ccw"]).json(), [])
+                self.assertEqual(self.client.delete("/api/complaints/NCRP-TN-2026-4410", headers=hdrs["admin_ccw"]).status_code, 404)
+
+                # Hash-chain integrity remains 100% INTACT!
+                post = verify_evidence_vault_integrity(db, evidence_dir=ev_dir, base_dir=tmp_root)
+                self.assertEqual(post["chain_integrity"], "INTACT")
+                self.assertFalse(post["tamper_detected"])
+                self.assertEqual(post["total_vault_records"], 2)
 
 
 if __name__ == "__main__":
