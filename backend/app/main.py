@@ -5,7 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
-from typing import Any, List, Optional
+import re
+from typing import Any, Dict, List, Optional
 import uuid
 from dotenv import load_dotenv
 
@@ -547,6 +548,33 @@ def get_fraud_ring_graph(
 from backend.app.ingestion.doc_parser import parse_complaint_document
 
 
+def _resolve_target_url_for_complaint(conn, row: Dict[str, Any], dom: str) -> str:
+    """Resolve target URL strictly from the current complaint/indicator without leaking other complaints' URLs."""
+    ind_raw = (row.get("indicator_raw_value") or "").strip()
+    if ind_raw.startswith(("http://", "https://")):
+        return ind_raw
+
+    with conn.cursor() as cur_u:
+        cur_u.execute(
+            """
+            SELECT raw_value FROM indicators
+            WHERE indicator_type = 'url' AND complaint_id = %s AND raw_value ILIKE %s
+            ORDER BY first_seen DESC LIMIT 1
+            """,
+            (row["complaint_id"], f"%{dom}%"),
+        )
+        u_row = cur_u.fetchone()
+        if u_row and str(u_row["raw_value"]).startswith(("http://", "https://")):
+            return str(u_row["raw_value"])
+
+    for match in re.findall(r"https?://[^\s\"'<>]+", row.get("raw_narrative") or ""):
+        cleaned = match.rstrip(".,;:!?)")
+        if dom.lower() in cleaned.lower():
+            return cleaned
+
+    return f"https://{dom}"
+
+
 def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional[str] = None, use_llm: bool = True):
     """Incremental LangGraph 4-agent pipeline: TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent."""
     conn = get_db_conn()
@@ -582,6 +610,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 SELECT DISTINCT ON (i.normalized_value)
                     i.id AS indicator_id,
                     i.complaint_id,
+                    i.raw_value AS indicator_raw_value,
                     i.normalized_value AS domain,
                     i.correlation_status,
                     c.ncrp_complaint_id,
@@ -598,24 +627,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
 
         for row in domains:
             dom = row["domain"]
-            with conn.cursor() as cur_u:
-                cur_u.execute(
-                    """
-                    SELECT raw_value FROM indicators
-                    WHERE indicator_type = 'url' AND complaint_id = %s AND raw_value ILIKE %s
-                    ORDER BY first_seen DESC LIMIT 1
-                    """,
-                    (row["complaint_id"], f"%{dom}%"),
-                )
-                u_row = cur_u.fetchone()
-                if not u_row:
-                    cur_u.execute(
-                        "SELECT raw_value FROM indicators WHERE indicator_type = 'url' AND raw_value ILIKE %s ORDER BY first_seen DESC LIMIT 1",
-                        (f"%{dom}%",),
-                    )
-                    u_row = cur_u.fetchone()
-
-            url = u_row["raw_value"] if (u_row and u_row["raw_value"].startswith("http")) else f"https://{dom}"
+            url = _resolve_target_url_for_complaint(conn, row, dom)
             assessment = run_agentic_investigation(
                 conn=conn,
                 indicator_id=str(row["indicator_id"]),

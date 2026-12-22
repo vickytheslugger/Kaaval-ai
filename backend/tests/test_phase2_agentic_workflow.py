@@ -727,6 +727,184 @@ class TestPhase2AgenticLangGraphWorkflow(unittest.TestCase):
         self.assertTrue(dec_b["details"]["confidence_changed"])
         self.assertIn("classifier verdict", dec_b["reason"].lower())
 
+    def test_08_failed_related_domain_never_inherits_parent_risk_and_shows_not_assessed(self) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = _AgenticFakeConn()
+
+        def fake_zone_b(domain, original_url, mobile_emulation=False, force_rescan=False):
+            if domain == "parent-scam.top":
+                return {
+                    "site_online": True,
+                    "original_url": original_url,
+                    "final_url": "https://offline-relay.invalid/pay",
+                    "http_status": 200,
+                    "redirect_chain": [original_url, "https://offline-relay.invalid/pay"],
+                    "capture_failure_reason": None,
+                    "page_title": "SBI KYC Instant Fee Payment",
+                    "visible_text": "Verify SBI KYC and pay Rs 500 via upi://pay?pa=scam@okaxis",
+                    "detected_elements": {"login_form": True, "payment_page": True, "suspicious_claims": True},
+                    "decoded_qr_payloads": ["upi://pay?pa=scam@okaxis&pn=Test"],
+                    "domain_intel": {"domain_age_days": 2},
+                    "captured_at": now_iso,
+                }
+            return {
+                "site_online": False,
+                "original_url": original_url,
+                "final_url": None,
+                "http_status": None,
+                "redirect_chain": [original_url],
+                "capture_failure_reason": "DNS resolution failure",
+                "page_title": None,
+                "visible_text": "",
+                "detected_elements": {},
+                "decoded_qr_payloads": [],
+                "domain_intel": {},
+                "captured_at": now_iso,
+            }
+
+        with patch("backend.app.agents.workflow.fetch_zone_b_raw", side_effect=fake_zone_b):
+            assessment = run_agentic_investigation(
+                conn=conn,
+                indicator_id="ind-parent-fail-rel",
+                complaint_id="comp-parent-fail-rel",
+                ncrp_complaint_id="NCRP-REL-FAIL",
+                domain="parent-scam.top",
+                original_url="https://parent-scam.top/kyc",
+                narrative="SBI KYC fraud link https://parent-scam.top/kyc demanded Rs 500 via UPI parent@okaxis and phone 98401 23456.",
+                correlation_status="New",
+                blacklist_status="Not Found",
+                use_llm=False,
+                force_rescan=True,
+            )
+
+        rel = assessment["related_domain_investigations"]
+        self.assertEqual(len(rel), 1)
+        self.assertEqual(rel[0]["domain"], "offline-relay.invalid")
+        self.assertFalse(rel[0]["site_online"])
+        self.assertFalse(rel[0]["risk_assessed"])
+        self.assertEqual(rel[0]["risk_level"], "Not assessed - capture failed")
+        self.assertIsNone(rel[0]["website_risk_pct"])
+        self.assertIsNone(rel[0]["payment_risk_pct"])
+        rel_dec = [d for d in assessment["decision_log"] if d["to_node"] == "InvestigateRelatedDomain"]
+        self.assertEqual(len(rel_dec), 1)
+        self.assertIn("Not assessed - capture failed", rel_dec[0]["reason"])
+
+    def test_09_decision_log_entries_appear_in_execution_order(self) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = _AgenticFakeConn()
+
+        def fake_zone_b(domain, original_url, mobile_emulation=False, force_rescan=False):
+            if domain == "order-parent.top":
+                return {
+                    "site_online": True,
+                    "original_url": original_url,
+                    "final_url": "https://order-relay.invalid/pay",
+                    "http_status": 200,
+                    "redirect_chain": [original_url, "https://order-relay.invalid/pay"],
+                    "capture_failure_reason": None,
+                    "page_title": "SBI KYC Instant Fee Payment",
+                    "visible_text": "Verify SBI KYC and pay Rs 500 via upi://pay?pa=scam@okaxis",
+                    "detected_elements": {"login_form": True, "payment_page": True, "suspicious_claims": True},
+                    "decoded_qr_payloads": ["upi://pay?pa=scam@okaxis&pn=Test"],
+                    "domain_intel": {"domain_age_days": 2},
+                    "captured_at": now_iso,
+                }
+            return {
+                "site_online": False,
+                "original_url": original_url,
+                "final_url": None,
+                "http_status": None,
+                "redirect_chain": [original_url],
+                "capture_failure_reason": "DNS resolution failure",
+                "captured_at": now_iso,
+            }
+
+        with patch("backend.app.agents.workflow.fetch_zone_b_raw", side_effect=fake_zone_b):
+            assessment = run_agentic_investigation(
+                conn=conn,
+                indicator_id="ind-order-1",
+                complaint_id="comp-order-1",
+                ncrp_complaint_id="NCRP-ORDER-01",
+                domain="order-parent.top",
+                original_url="https://order-parent.top/kyc",
+                narrative="SBI KYC fraud link https://order-parent.top/kyc demanded Rs 500 via UPI parent@okaxis.",
+                correlation_status="New",
+                blacklist_status="Not Found",
+                use_llm=False,
+                force_rescan=True,
+            )
+
+        dlog = assessment["decision_log"]
+        self.assertEqual([d["seq"] for d in dlog], list(range(1, len(dlog) + 1)))
+        timestamps = [d["timestamp"] for d in dlog]
+        self.assertEqual(timestamps, sorted(timestamps))
+
+        conditions = [d["condition"] for d in dlog]
+        self.assertEqual(
+            conditions,
+            [
+                "initial_triage_complete",
+                "confidence_sufficient",
+                "payment_page_found",
+                "new_related_domain_found",
+                "ready_for_legal_staging",
+            ],
+        )
+
+    def test_10_pipeline_url_resolution_scoped_to_current_complaint(self) -> None:
+        from backend.app.main import _resolve_target_url_for_complaint
+
+        class _NoUrlCur:
+            def __init__(self):
+                self.queries = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                self.queries.append((sql, params))
+
+            def fetchone(self):
+                return None
+
+        class _NoUrlConn:
+            def __init__(self):
+                self.cur = _NoUrlCur()
+
+            def cursor(self):
+                return self.cur
+
+        # Case A: Domain indicator itself holds the complaint's exact URL
+        conn_a = _NoUrlConn()
+        url_a = _resolve_target_url_for_complaint(
+            conn_a,
+            {
+                "complaint_id": "comp-job",
+                "indicator_raw_value": "http://mock-scams:9090/amazon-job",
+                "raw_narrative": "Amazon VIP task http://mock-scams:9090/amazon-job",
+            },
+            "mock-scams",
+        )
+        self.assertEqual(url_a, "http://mock-scams:9090/amazon-job")
+
+        # Case B: indicator_raw_value is bare domain, no 'url' row for complaint -> extracts from raw_narrative, never cross-complaint
+        conn_b = _NoUrlConn()
+        url_b = _resolve_target_url_for_complaint(
+            conn_b,
+            {
+                "complaint_id": "comp-job",
+                "indicator_raw_value": "mock-scams",
+                "raw_narrative": "Amazon VIP task http://mock-scams:9090/amazon-job requested Rs 3000.",
+            },
+            "mock-scams",
+        )
+        self.assertEqual(url_b, "http://mock-scams:9090/amazon-job")
+        self.assertEqual(len(conn_b.cur.queries), 1)
+        self.assertIn("complaint_id = %s", conn_b.cur.queries[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

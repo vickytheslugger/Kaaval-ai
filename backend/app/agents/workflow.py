@@ -469,11 +469,39 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
         "sub_actions": [],
     })
 
+    dlog = list(state.get("decision_log") or [])
+    candidate_state = {
+        "zone_b": persisted_zb,
+        "confidence_score": conf,
+        "ai_uncertainty": state.get("ai_uncertainty"),
+        "narrative": state.get("narrative"),
+        "triage": state.get("triage"),
+    }
+    low_conf_now, _, conf_now = _assess_low_confidence(candidate_state)
+    attempts_now = int(state.get("evidence_gather_attempts", 0))
+    loops_now = int(state.get("loop_iterations", 0))
+    if not low_conf_now or attempts_now >= MAX_EVIDENCE_RETRIES or loops_now >= MAX_GRAPH_ITERATIONS:
+        next_target = "DeepPaymentAnalysis" if has_pay else "CorrelationAgent"
+        dlog = _append_decision(
+            dlog,
+            edge=(
+                "SandboxInvestigatorAgent -> DeepPaymentAnalysis (skip GatherMoreEvidence)"
+                if has_pay
+                else "SandboxInvestigatorAgent -> CorrelationAgent"
+            ),
+            from_node="SandboxInvestigatorAgent",
+            to_node="GatherMoreEvidence" if has_pay else "CorrelationAgent",
+            condition="confidence_sufficient",
+            reason=f"Skipped extra evidence retry (confidence={conf_now:.2f}, cap={MAX_EVIDENCE_RETRIES}); proceeding to {next_target}.",
+            triggered=False,
+        )
+
     return {
         "zone_b": persisted_zb,
         "payment_page_detected": has_pay,
         "confidence_score": conf,
         "agent_trace": trace,
+        "decision_log": dlog,
     }
 
 
@@ -1011,16 +1039,27 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
         complaint_reference=state.get("ncrp_complaint_id"),
         evidence_source="sandboxed_playwright_related_domain",
     )
-    rel_typosquat = check_typosquat(rel_dom)
-    rel_risk = evaluate_dual_risk_in_memory(
-        domain=rel_dom,
-        narrative=state.get("narrative") or "",
-        correlation_status="Correlated",
-        blacklist_status="Not Found",
-        is_lookalike=bool(rel_typosquat.get("is_lookalike")),
-        zone_b=persisted_rel,
-        use_llm=bool(state.get("use_llm", True)),
-    )
+    capture_loaded = bool(persisted_rel.get("site_online")) and not bool(rel_zb.get("ssrf_blocked"))
+    if capture_loaded:
+        rel_typosquat = check_typosquat(rel_dom)
+        rel_risk = evaluate_dual_risk_in_memory(
+            domain=rel_dom,
+            narrative=state.get("narrative") or "",
+            correlation_status="Correlated",
+            blacklist_status="Not Found",
+            is_lookalike=bool(rel_typosquat.get("is_lookalike")),
+            zone_b=persisted_rel,
+            use_llm=bool(state.get("use_llm", True)),
+        )
+        rel_risk_level = rel_risk["risk_level"]
+        rel_web_pct: Optional[float] = rel_risk["website_risk_pct"]
+        rel_pay_pct: Optional[float] = rel_risk["payment_risk_pct"]
+        rel_risk_assessed = True
+    else:
+        rel_risk_level = "Not assessed - capture failed"
+        rel_web_pct = None
+        rel_pay_pct = None
+        rel_risk_assessed = False
 
     rel_summary = {
         "domain": rel_dom,
@@ -1036,9 +1075,10 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
         "http_status": persisted_rel.get("http_status"),
         "ssrf_blocked": bool(rel_zb.get("ssrf_blocked")),
         "capture_failure_reason": persisted_rel.get("capture_failure_reason"),
-        "risk_level": rel_risk["risk_level"],
-        "website_risk_pct": rel_risk["website_risk_pct"],
-        "payment_risk_pct": rel_risk["payment_risk_pct"],
+        "risk_assessed": rel_risk_assessed,
+        "risk_level": rel_risk_level,
+        "website_risk_pct": rel_web_pct,
+        "payment_risk_pct": rel_pay_pct,
         "ip": (persisted_rel.get("domain_intel") or {}).get("ip"),
         "ssl_issuer": (persisted_rel.get("domain_intel") or {}).get("ssl_issuer"),
     }
@@ -1056,10 +1096,17 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
     if can_continue:
         remaining.extend(discovered_hops)
 
+    if rel_zb.get("ssrf_blocked"):
+        outcome_txt = "SSRF blocked cleanly; Not assessed - capture failed"
+    elif not capture_loaded:
+        failure_note = persisted_rel.get("capture_failure_reason") or "capture failed"
+        outcome_txt = f"Not assessed - capture failed ({failure_note})"
+    else:
+        outcome_txt = f"HTTP {rel_zb.get('http_status')}, risk={rel_risk_level} ({rel_web_pct}%/{rel_pay_pct}%)"
+
     reason_txt = (
         f"New related domain '{rel_dom}' (source={rel_source}) investigated at depth "
-        f"{rel_depth}/{MAX_RELATED_DOMAIN_DEPTH}: "
-        + ("SSRF blocked cleanly" if rel_zb.get("ssrf_blocked") else f"HTTP {rel_zb.get('http_status')}, risk={rel_risk['risk_level']} ({rel_risk['website_risk_pct']}%/{rel_risk['payment_risk_pct']}%)")
+        f"{rel_depth}/{MAX_RELATED_DOMAIN_DEPTH}: {outcome_txt}"
     )
     dlog = _append_decision(
         dlog,
@@ -1101,11 +1148,11 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
             "depth": rel_depth,
             "max_depth": MAX_RELATED_DOMAIN_DEPTH,
             "reason": reason_txt,
-            "risk_level": rel_risk["risk_level"],
+            "risk_level": rel_risk_level,
         })
         trace[2]["sub_actions"] = subs
         trace[2]["details"]["related_domains_investigated"] = [x["domain"] for x in investigated]
-        trace[2]["decision"] = f"{trace[2]['decision']} | [RelatedDomain #{len(investigated)} @ depth {rel_depth}/{MAX_RELATED_DOMAIN_DEPTH}: {rel_dom} -> {rel_risk['risk_level']}]"
+        trace[2]["decision"] = f"{trace[2]['decision']} | [RelatedDomain #{len(investigated)} @ depth {rel_depth}/{MAX_RELATED_DOMAIN_DEPTH}: {rel_dom} -> {rel_risk_level}]"
 
     return {
         "related_domain_queue": remaining,
@@ -1143,19 +1190,6 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
     dlog = list(state.get("decision_log") or [])
     related_inv = list(state.get("related_domain_investigations") or [])
     deep_pay = dict(state.get("deep_payment_result") or {})
-
-    # Note any skipped conditional branches so officers have an explicit audit trail
-    if not any(d.get("to_node") == "GatherMoreEvidence" for d in dlog):
-        _, _, conf_now = _assess_low_confidence(state)
-        dlog = _append_decision(
-            dlog,
-            edge="SandboxInvestigatorAgent -> CorrelationAgent",
-            from_node="SandboxInvestigatorAgent",
-            to_node="CorrelationAgent",
-            condition="confidence_sufficient",
-            reason=f"Skipped extra evidence retry (confidence={conf_now:.2f}, cap={MAX_EVIDENCE_RETRIES}).",
-            triggered=False,
-        )
 
     assessment = evaluate_dual_risk(
         conn=conn,
