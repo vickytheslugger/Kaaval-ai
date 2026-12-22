@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
-from typing import Optional
+from typing import Any, List, Optional
 import uuid
 import pandas as pd
 import yaml
@@ -512,7 +512,7 @@ def get_fraud_ring_graph(
     )
 
 from fastapi import UploadFile, File, HTTPException
-from typing import Optional
+from typing import Any, List, Optional
 from backend.app.ingestion.doc_parser import parse_complaint_document
 
 
