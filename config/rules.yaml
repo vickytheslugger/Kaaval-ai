@@ -60,7 +60,7 @@ website_red_flags:
   - { id: "COR_04", category: "Correlation", label: "Repeated payment identifier across multiple scams", weight: 10 }
 
 threat_feeds:
-  - { name: "TN_Police_Internal_Blocklist", enabled: true, reliability: 1.00 }
-  - { name: "URLhaus", enabled: true, reliability: 0.90 }
-  - { name: "PhishTank", enabled: true, reliability: 0.85 }
-  - { name: "OpenPhish", enabled: true, reliability: 0.85 }
+  - { name: "TN_Police_Internal_Blocklist", enabled: true, reliability: 1.00, feed_type: "local_db", default_status: "Confirmed Blacklisted", reason_category: "Law Enforcement Verified" }
+  - { name: "URLhaus", enabled: true, reliability: 0.90, feed_type: "url_list", default_status: "Reported", reason_category: "Malware/Phishing URL Feed" }
+  - { name: "PhishTank", enabled: true, reliability: 0.85, feed_type: "phishing_feed", default_status: "Reported", reason_category: "Community Phishing Feed" }
+  - { name: "OpenPhish", enabled: true, reliability: 0.85, feed_type: "url_list", default_status: "Suspected", reason_category: "Automated Phishing Feed" }

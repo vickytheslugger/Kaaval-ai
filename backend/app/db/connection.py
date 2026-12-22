@@ -5,12 +5,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
 def get_db_conn():
+    password = os.getenv("POSTGRES_PASSWORD")
+    if not password:
+        raise RuntimeError(
+            "POSTGRES_PASSWORD environment variable must be configured; default hardcoded DB passwords are disabled."
+        )
     return psycopg2.connect(
-        host="127.0.0.1",
-        port=5432,
+        host=os.getenv("POSTGRES_HOST", "127.0.0.1"),
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
         dbname=os.getenv("POSTGRES_DB", "kaaval_intel"),
         user=os.getenv("POSTGRES_USER", "kaaval_admin"),
-        password=os.getenv("POSTGRES_PASSWORD", "kaaval_local_dev_2026"),
+        password=password,
         cursor_factory=RealDictCursor,
     )

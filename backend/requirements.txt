@@ -17,3 +17,4 @@ python-docx
 httpx
 python-multipart
 pymupdf
+argon2-cffi>=23.1.0

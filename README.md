@@ -9,13 +9,13 @@ Kaaval-AI is a two-zone cybercrime investigation workbench built for NCRP compla
 Kaaval-AI uses a **two-zone architecture** that separates local investigation data and decision-making from live external web capture:
 
 - **Zone A — Local Investigation Core (`backend/app/main.py`, `:8000`)**
-  - Stores complaints, indicators, risk assessments, officer feedback, and append-only audit logs in PostgreSQL (`db/init.sql`), with Redis provisioned for session/cache infrastructure (`docker-compose.yml`).
-  - Runs the 4-node **LangGraph** investigation workflow (`backend/app/agents/workflow.py`), dual Website/Payment risk engine (`backend/app/scoring/risk_engine.py`), NetworkX transaction graph (`backend/app/graph/transaction_intel.py`), RBAC auth (`backend/app/auth.py`), and DOCX legal pack generator (`backend/app/legal/doc_generator.py`).
-  - Optionally calls a local Ollama instance (`qwen3.5:4b`) for contextual extraction/classification, with deterministic regex and rule-based fallbacks when Ollama is unavailable.
-- **Zone B — Isolated Capture Sandbox (`sandbox-worker/collector.py`, `:8001`, Docker `zone_b_egress_net`)**
-  - Runs headless Chromium via Playwright (`v1.49.0`) inside an unprivileged container (`cap_drop: ALL`, `no-new-privileges:true`, `accept_downloads=False`, `mem_limit: 1g`, `pids_limit: 256`).
-  - Enforces pre-flight and hop-by-hop HTTP `3xx` redirect SSRF protection (`resolve_and_validate_redirects` + Playwright `route.fetch(max_redirects=0)`) blocking loopback, private, link-local, and cloud-metadata IP targets with HTTP `403`.
-  - Collects screenshots, HTML source, WHOIS, DNS (`A`/`NS`/`MX`), SSL issuer/expiry, CDN hints, and embedded UPI QR codes (`pyzbar`), writing artifacts to `./evidence_store/` with SHA-256 verification back into Zone A's hash-chained `evidence_vault`.
+  - Stores complaints, indicators, monitoring configuration/snapshots/alerts, risk assessments, officer feedback, and append-only audit logs in PostgreSQL (`db/init.sql`, `backend/app/db/migrations.py`), with Redis provisioned for session revocation, Zone B caching, rate limiting, and monitoring locks.
+  - Runs the 4-node **LangGraph** investigation workflow (`backend/app/agents/workflow.py`), local-only AI wrapper with anti-hallucination grounding (`backend/app/agents/local_ai.py`), payment/QR intelligence (`backend/app/scoring/payment_intel.py`), configurable threat intelligence (`backend/app/intelligence/threat_intel.py`), dual Website/Payment risk engine (`backend/app/scoring/risk_engine.py`), periodic 11-signal domain monitor (`backend/app/monitoring/domain_monitor.py`), NetworkX transaction & fraud-ring graphs (`backend/app/graph/`), Argon2id + RBAC auth (`backend/app/auth.py`, `backend/app/security.py`), and DOCX legal pack generator (`backend/app/legal/doc_generator.py`).
+  - Optionally calls a **local-only** Ollama instance (`qwen3.5:4b`, rejecting external LLM endpoints) for contextual extraction/classification, with deterministic regex and rule-based fallbacks when Ollama is unavailable.
+- **Zone B — Isolated Capture Sandbox (`sandbox-worker/collector.py`, `sandbox-worker/ssrf_guard.py`, `:8001`, Docker `zone_b_egress_net`)**
+  - Runs headless Chromium via Playwright (`v1.49.0`) inside an unprivileged container (`cap_drop: ALL`, `no-new-privileges:true`, `accept_downloads=False`, `mem_limit: 1g`, `pids_limit: 256`, `--host-resolver-rules=MAP * ~NOTFOUND`).
+  - Enforces connection-boundary SSRF protection (`ssrf_guard.py` DNS pinning + `pinned_http_fetch` + hop-by-hop redirect revalidation + response size limits) blocking non-HTTP schemes, malformed/obfuscated URLs, private/loopback/link-local IPv4/IPv6, and cloud metadata targets with HTTP `403`.
+  - Collects screenshots, HTML source, WHOIS (registrar, dates, statuses, abuse contact), DNS (`A`/`AAAA`/`NS`/`MX`/`TXT`/`CNAME`), Team Cymru ASN/hosting org, SSL/TLS cert metadata & SHA-256 fingerprint, optional authorised passive DNS (`KAAVAL_PASSIVE_DNS_URL`), CDN hints, and embedded QR payloads (`pyzbar`), writing artifacts to `./evidence_store/` with SHA-256 verification back into Zone A's hash-chained `evidence_vault`.
 
 > **Architectural note:** Zone A and Zone B are isolated at the process/container/network-bridge level on the same workstation; this is **not** a physically air-gapped deployment.
 
@@ -34,15 +34,7 @@ Every domain evaluation in `/api/pipeline/run` and auto-scanned `/api/ingest/let
 
 ## Role-Based Access Control (RBAC)
 
-`backend/app/auth.py` implements HMAC-SHA256 Bearer token authentication (`POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/roles`) with three seeded station accounts:
-
-| Role | Seeded Username | Default Station Passcode | Authorised Mutating Actions |
-| :--- | :--- | :--- | :--- |
-| `analyst` | `analyst_ccw` | `kaaval-analyst-2026` | Ingest NCRP files, complaint letters, UPI logs; run LangGraph Zone B pipeline; run drift check (`POST /api/ingest/*`, `/api/pipeline/run`, `/api/monitor/check-drift`) |
-| `investigating_officer` | `io_chennai_01` | `kaaval-io-2026` | All `analyst` actions + verify assessments & confirm/reject red flags (`/verify`) + generate Sec 63(4)(c) BSA & BNSS freeze drafts (`/generate-legal`) |
-| `nodal_officer` (DIG) | `dig_nodal_tn` | `kaaval-nodal-2026` | All `investigating_officer` actions + final Sec 79(3)(b) takedown approval (`/approve-takedown`), policy YAML updates (`POST /api/rules`), and complaint deletion (`DELETE /api/complaints/*`) |
-
-Unauthenticated mutating calls return `401 Unauthorized`; insufficient-role calls return `403 Forbidden`. Passcodes can be overridden via `KAAVAL_ANALYST_PASSWORD`, `KAAVAL_IO_PASSWORD`, `KAAVAL_NODAL_PASSWORD`, and `KAAVAL_AUTH_SECRET`.
+`backend/app/auth.py` implements Argon2id password verification, HMAC-SHA256 Bearer token authentication, Redis-backed token revocation, and granular `require_permissions(...)` RBAC (`POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/roles`) across four roles (`admin`, `analyst`, `investigating_officer`, `nodal_officer`). No default passcodes or signing secrets are hardcoded; configure `KAAVAL_AUTH_SECRET`, `POSTGRES_PASSWORD`, and `KAAVAL_*_PASSWORD_HASH` via environment variables (see [`.env.example`](.env.example) and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md)).
 
 ---
 
@@ -52,10 +44,10 @@ Unauthenticated mutating calls return `401 Unauthorized`; insufficient-role call
 | :--- | :--- | :--- | :--- |
 | **(a)** | Daily NCRP complaint ingestion (`.xlsx`/`.csv`) & citizen complaint letters (`.pdf`/`.docx`/`.doc`/`.txt`) with deduplication | **Done** | `backend/app/main.py`, `backend/app/ingestion/doc_parser.py`, `db/init.sql` |
 | **(b)** | Multilingual indicator extraction (URLs, domains, UPI IDs, phones, handles, emails, bank accounts) across EN/Tamil/Tanglish | **Done** *(OCR for scanned PDFs requires optional local Tesseract `eng+tam`; Ollama `qwen3.5:4b` falls back to regex)* | `backend/app/agents/extractor.py`, `backend/app/ingestion/doc_parser.py` |
-| **(c)** | Local cross-complaint correlation & brand lookalike/typosquat detection | **Done** | `backend/app/agents/correlator.py`, `backend/app/agents/workflow.py` |
-| **(d)** | Isolated web capture with failure-mode enumeration, SSRF redirect protection & autonomous mobile retry | **Done** | `sandbox-worker/collector.py`, `backend/app/agents/zone_b_client.py`, `backend/app/agents/workflow.py` |
-| **(e)** | Domain intelligence & passive fingerprinting (WHOIS, DNS A/NS/MX, SSL cert, CDN, QR decode) | **Done** | `sandbox-worker/collector.py` |
-| **(f)** | Local & authorised blacklist / whitelist matching | **Partial** *(Local PostgreSQL `blacklist_entries` table & `TN_Police_Whitelist`/`URLhaus` seeded entries work; external threat feed URLs in `rules.yaml` are not auto-polled by a background sync job)* | `db/init.sql`, `backend/app/agents/correlator.py`, `config/rules.yaml` |
+| **(c)** | Local cross-complaint correlation (domains, similar URLs, typos/TLD/homoglyph variants, shared IPs, nameservers, SSL certs, redirects, payment handles) | **Done** | `backend/app/agents/correlator.py`, `backend/app/graph/fraud_ring.py`, `backend/app/agents/workflow.py` |
+| **(d)** | Isolated web capture with failure-mode enumeration, DNS-pinned SSRF protection & autonomous mobile retry | **Done** | `sandbox-worker/collector.py`, `sandbox-worker/ssrf_guard.py`, `backend/app/agents/zone_b_client.py`, `backend/app/agents/workflow.py` |
+| **(e)** | Domain intelligence & passive fingerprinting (WHOIS, DNS A/AAAA/NS/MX/TXT/CNAME, Team Cymru ASN/org, SSL cert & fingerprint, optional PDNS, QR classification) | **Done** | `sandbox-worker/collector.py`, `backend/app/agents/zone_b_client.py`, `backend/app/scoring/payment_intel.py` |
+| **(f)** | Configurable threat intelligence matching with full provenance & non-sufficiency enforcement | **Done** | `backend/app/intelligence/threat_intel.py`, `backend/app/main.py` (`/api/threat-feeds/sync`, `/api/threat-intel/lookup`), `config/rules.yaml` |
 | **(g)** | Payment signal detection & directed account-to-account mule graph analysis (NetworkX) | **Done** | `backend/app/agents/zone_b_client.py`, `backend/app/graph/transaction_intel.py`, `frontend/src/App.jsx` |
 | **(h)** | Dual red-flag risk scoring (Website Risk % and Payment Risk % with configurable weights) | **Done** | `backend/app/scoring/risk_engine.py`, `config/rules.yaml` |
 | **(i)** | Website & fraud-type classification across 21 categories with trusted official domain protection | **Done** | `backend/app/scoring/risk_engine.py`, `config/rules.yaml` |
@@ -65,7 +57,7 @@ Unauthenticated mutating calls return `401 Unauthorized`; insufficient-role call
 | **(m)** | 24-column consolidated report export (`.xlsx` & `.csv`) | **Done** | `backend/app/main.py` (`/api/export/consolidated`, `/api/download/report`) |
 | **(n)** | Tamper-evident SHA-256 evidence vault & full payload + `prev_record_hash` chain verification | **Done** | `backend/app/agents/zone_b_client.py`, `backend/app/main.py` (`/api/vault/verify-chain`) |
 | **(o)** | Statutory legal pack generation (Sec 79(3)(b) IT Act, Sec 63(4)(c) BSA Part A & B, BNSS Sec 106/107 draft) gated by IO verification & Nodal approval | **Done** | `backend/app/legal/doc_generator.py`, `backend/app/main.py` |
-| **(p)** | Periodic domain monitoring & content/HTTP hash drift detection | **Partial** *(`/api/monitor/check-drift` is implemented as an on-demand endpoint referencing `DEMO_TARGET_MAP`, currently empty in production mode, without an active cron scheduler)* | `backend/app/main.py` (`/api/monitor/check-drift`), `backend/app/agents/zone_b_client.py` |
+| **(p)** | Periodic 11-signal domain monitoring, DB-backed intervals, noise-resistant drift diffing & alerts | **Done** | `backend/app/monitoring/domain_monitor.py`, `backend/app/main.py` (`/api/monitor/*`), `db/init.sql` |
 
 ---
 

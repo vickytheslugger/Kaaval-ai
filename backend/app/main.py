@@ -1,20 +1,29 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import io
 import json
+import os
 from typing import Optional
+import uuid
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+import yaml
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
 
 from backend.app.auth import (
     LoginRequest,
     authenticate_station_user,
+    decode_access_token,
     get_current_user,
     issue_access_token,
     list_public_roles,
+    require_permissions,
     require_roles,
     revoke_token,
+    validate_security_configuration,
 )
 from backend.app.cache.redis_client import get_redis_status
 from backend.app.db.connection import get_db_conn
@@ -22,16 +31,42 @@ from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators
 from backend.app.agents.correlator import correlate_indicator
 from backend.app.agents.workflow import run_agentic_investigation
+from backend.app.evidence.vault import (
+    CHAIN_OF_CUSTODY_DISCLAIMER,
+    compute_bytes_sha256,
+    verify_evidence_vault_integrity,
+)
+from backend.app.intelligence.threat_intel import lookup_threat_intelligence, sync_configured_threat_feeds
 from backend.app.monitoring.domain_monitor import (
+    acknowledge_monitoring_alert,
+    get_monitoring_config,
     get_monitoring_status,
+    list_monitoring_alerts,
+    list_monitoring_configs,
     list_monitoring_history,
     monitor_scheduler_loop,
     run_monitoring_cycle,
+    update_monitoring_config,
+)
+from backend.app.security import (
+    BASE_DIR,
+    DATASETS_DIR,
+    EVIDENCE_DIR,
+    LEGAL_DIR,
+    RULES_FILE,
+    get_allowed_cors_origins,
+    rate_limit,
+    read_and_validate_upload,
+    record_audit_event,
+    record_audit_event_standalone,
+    safe_resolve_under_dir,
+    validate_csrf_request,
 )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_security_configuration()
     ensure_schema_migrations()
     stop_event = asyncio.Event()
     monitor_task = asyncio.create_task(monitor_scheduler_loop(stop_event))
@@ -53,66 +88,118 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+@app.middleware("http")
+async def security_headers_and_csrf_middleware(request: Request, call_next):
+    try:
+        validate_csrf_request(request)
+    except HTTPException as exc:
+        resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    else:
+        resp = await call_next(request)
+
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    resp.headers["Cross-Origin-Resource-Policy"] = "same-site"
+    if request.url.path.startswith("/api/evidence/") and request.url.path.lower().endswith(".html"):
+        resp.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    else:
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    if request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=get_allowed_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
 )
+
 
 @app.get("/health")
 def health_check():
-    try:
-        conn = get_db_conn()
-        with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS tables FROM information_schema.tables WHERE table_schema='public';")
-            count = cur.fetchone()["tables"]
-        conn.close()
-        return {
-            "status": "ok",
-            "zone": "Zone A (Offline Core)",
-            "postgres_tables": count,
-            "redis": get_redis_status(),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    return {"status": "ok", "zone": "Zone A (Offline Core)"}
+
 
 @app.get("/api/auth/roles")
 def get_station_roles():
     return {"roles": list_public_roles()}
 
+
 @app.post("/api/auth/login")
-def login_station_user(req: LoginRequest):
-    user = authenticate_station_user(req.username, req.password)
+def login_station_user(
+    req: LoginRequest,
+    request: Request,
+    _: None = Depends(rate_limit("auth_login", 10, 60)),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        user = authenticate_station_user(req.username, req.password)
+    except HTTPException:
+        record_audit_event_standalone(
+            actor=req.username.strip()[:64] or "unknown",
+            action="AUTH_LOGIN_FAILURE",
+            entity_type="auth_session",
+            details={"ip": client_ip},
+        )
+        raise
+
     token = issue_access_token(user)
-    return {"access_token": token, "token_type": "bearer", "user": user}
+    claims = decode_access_token(token)
+    record_audit_event_standalone(
+        actor=user["officer_id"],
+        action="AUTH_LOGIN_SUCCESS",
+        entity_type="auth_session",
+        details={"role": user["role"], "ip": client_ip},
+    )
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "csrf_token": claims.get("csrf"),
+        "user": user,
+    }
+
 
 @app.get("/api/auth/me")
 def get_authenticated_user(current_user: dict = Depends(get_current_user)):
     return {"user": current_user}
 
+
 @app.post("/api/auth/logout")
-def logout_station_user(authorization: Optional[str] = Header(default=None), current_user: dict = Depends(get_current_user)):
+def logout_station_user(
+    authorization: Optional[str] = Header(default=None),
+    current_user: dict = Depends(get_current_user),
+):
     if authorization and authorization.lower().startswith("bearer "):
         revoke_token(authorization.split(" ", 1)[1].strip())
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="AUTH_LOGOUT",
+        entity_type="auth_session",
+        details={"role": current_user.get("role")},
+    )
     return {"status": "logged_out", "username": current_user["sub"]}
+
 
 @app.post("/api/ingest/ncrp")
 async def ingest_ncrp_file(
     file: UploadFile = File(...),
     use_llm: bool = Query(True, description="Enable local Ollama qwen3.5:4b contextual extraction"),
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("complaints:write")),
+    _: None = Depends(rate_limit("ingest", 20, 60)),
 ):
-    raw_bytes = await file.read()
-    filename = file.filename or "upload.csv"
+    filename, raw_bytes = await read_and_validate_upload(file, {".xlsx", ".csv"})
 
     try:
         if filename.lower().endswith(".xlsx"):
             df = pd.read_excel(io.BytesIO(raw_bytes))
-        elif filename.lower().endswith(".csv"):
-            df = pd.read_csv(io.BytesIO(raw_bytes))
         else:
-            raise HTTPException(status_code=400, detail="Only .xlsx or .csv files are supported.")
+            df = pd.read_csv(io.BytesIO(raw_bytes))
     except HTTPException:
         raise
     except Exception as e:
@@ -267,10 +354,14 @@ async def ingest_ncrp_file(
 @app.post("/api/ingest/transactions")
 async def ingest_transactions(
     file: UploadFile = File(...),
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("complaints:write")),
+    _: None = Depends(rate_limit("ingest", 20, 60)),
 ):
-    raw_bytes = await file.read()
-    df = pd.read_csv(io.BytesIO(raw_bytes))
+    filename, raw_bytes = await read_and_validate_upload(file, {".csv"})
+    try:
+        df = pd.read_csv(io.BytesIO(raw_bytes))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Failed to parse CSV: {e}")
 
     conn = get_db_conn()
     inserted = 0
@@ -299,14 +390,78 @@ async def ingest_transactions(
                     ),
                 )
                 inserted += cur.rowcount
+        record_audit_event(
+            conn,
+            actor=current_user["officer_id"],
+            action="INGEST_TRANSACTIONS",
+            entity_type="transactions",
+            details={"filename": filename, "inserted": inserted, "role": current_user["role"]},
+        )
         conn.commit()
     finally:
         conn.close()
 
     return {"transactions_inserted": inserted, "total_rows": len(df)}
 
+@app.get("/api/complaints")
+def list_complaints(
+    limit: int = Query(100, ge=1, le=500),
+    current_user: dict = Depends(require_permissions("complaints:read")),
+):
+    """Return ingested NCRP/station complaints with real indicator and assessment counts."""
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT c.id, c.ncrp_complaint_id, c.raw_narrative, c.source_file, c.ingested_at,
+                       COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', 'EN/TA/Tanglish') AS language_tag,
+                       COUNT(DISTINCT i.id) AS indicator_count,
+                       COUNT(DISTINCT CASE WHEN i.indicator_type = 'domain' THEN i.normalized_value END) AS domain_count,
+                       COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc') THEN i.normalized_value END) AS payment_indicator_count,
+                       COALESCE(ARRAY_AGG(DISTINCT i.normalized_value) FILTER (WHERE i.indicator_type = 'domain'), '{}') AS domains,
+                       (
+                           SELECT r2.id::text
+                           FROM risk_assessments r2
+                           JOIN indicators i2 ON i2.id = r2.indicator_id
+                           WHERE i2.complaint_id = c.id
+                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           LIMIT 1
+                       ) AS primary_assessment_id,
+                       (
+                           SELECT r2.risk_level
+                           FROM risk_assessments r2
+                           JOIN indicators i2 ON i2.id = r2.indicator_id
+                           WHERE i2.complaint_id = c.id
+                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           LIMIT 1
+                       ) AS primary_risk_level,
+                       (
+                           SELECT r2.officer_verification_status
+                           FROM risk_assessments r2
+                           JOIN indicators i2 ON i2.id = r2.indicator_id
+                           WHERE i2.complaint_id = c.id
+                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           LIMIT 1
+                       ) AS primary_verification_status
+                FROM complaints c
+                LEFT JOIN indicators i ON i.complaint_id = c.id
+                GROUP BY c.id
+                ORDER BY c.ingested_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
 @app.get("/api/indicators")
-def list_indicators(limit: int = 100):
+def list_indicators(
+    limit: int = Query(100, ge=1, le=500),
+    current_user: dict = Depends(require_permissions("complaints:read")),
+):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -330,7 +485,7 @@ from backend.app.agents.correlator import check_typosquat
 from backend.app.scoring.risk_engine import evaluate_dual_risk
 
 @app.get("/api/graph/transactions")
-def get_transaction_graph():
+def get_transaction_graph(current_user: dict = Depends(require_permissions("investigations:read"))):
     return analyze_transaction_graph()
 
 
@@ -338,6 +493,7 @@ def get_transaction_graph():
 def get_fraud_ring_graph(
     syndicates_only: bool = Query(False, description="Return only multi-complaint Syndicate Clusters"),
     include_transactions: bool = Query(True, description="Include uploaded UPI/IMPS transaction edges when present"),
+    current_user: dict = Depends(require_permissions("investigations:read")),
 ):
     return build_fraud_ring_graph(
         syndicates_only=syndicates_only,
@@ -455,9 +611,22 @@ def run_enrichment_and_scoring(
     force_rescan: bool = False,
     complaint_id: Optional[str] = None,
     use_llm: bool = True,
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("investigations:run")),
+    _: None = Depends(rate_limit("pipeline", 10, 60)),
 ):
-    return _execute_agentic_pipeline(force_rescan=force_rescan, complaint_id=complaint_id, use_llm=use_llm)
+    res = _execute_agentic_pipeline(force_rescan=force_rescan, complaint_id=complaint_id, use_llm=use_llm)
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="PIPELINE_RUN",
+        entity_type="investigation_pipeline",
+        details={
+            "role": current_user["role"],
+            "domains_evaluated": res.get("domains_evaluated"),
+            "force_rescan": force_rescan,
+            "complaint_id": complaint_id,
+        },
+    )
+    return res
 
 
 @app.post("/api/ingest/letter")
@@ -466,16 +635,11 @@ async def ingest_complaint_letter(
     use_llm: bool = True,
     auto_scan: bool = True,
     complaint_id: Optional[str] = None,
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("complaints:write")),
+    _: None = Depends(rate_limit("ingest", 20, 60)),
 ):
     """Ingests a single real citizen complaint letter (.pdf, .docx, .doc, .txt) with zero duplicates."""
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded complaint letter is empty.")
-    if len(raw_bytes) > 15 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Complaint file exceeds 15 MB limit.")
-
-    filename = file.filename or "complaint_letter.txt"
+    filename, raw_bytes = await read_and_validate_upload(file, {".pdf", ".docx", ".doc", ".txt"})
     try:
         parsed = parse_complaint_document(filename, raw_bytes)
     except ValueError as exc:
@@ -604,19 +768,21 @@ async def ingest_complaint_letter(
     }
 
 @app.get("/api/assessments")
-def list_assessments():
+def list_assessments(current_user: dict = Depends(require_permissions("investigations:read"))):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT * FROM (
                     SELECT DISTINCT ON (i.normalized_value)
-                           r.id, c.ncrp_complaint_id, i.normalized_value AS domain,
+                           r.id, c.ncrp_complaint_id, i.normalized_value AS domain, i.correlation_status,
                            r.website_risk_pct, r.payment_risk_pct, r.risk_level,
                            r.ai_website_type, r.ai_fraud_type, r.ai_confidence,
-                           r.officer_verification_status, r.nodal_approval_status,
+                           r.officer_verification_status, r.officer_final_category,
+                           r.verified_by, r.verified_at,
+                           r.nodal_approval_status, r.nodal_approved_by, r.nodal_approved_at,
                            r.action_recommended, r.agent_trace,
-                           e.http_status, e.capture_failure_reason, e.record_hash,
+                           e.http_status, e.capture_failure_reason, e.record_hash, e.captured_at,
                            (e.http_status IS NOT NULL AND e.capture_failure_reason IS NULL) AS site_online
                     FROM risk_assessments r
                     JOIN indicators i ON i.id = r.indicator_id
@@ -640,21 +806,75 @@ from backend.app.legal.doc_generator import (
     generate_bnss_freeze_draft,
 )
 
+ALLOWED_VERIFICATION_STATUSES = {
+    "Confirmed",
+    "Modified",
+    "Rejected",
+    "Requires Further Examination",
+    "Benign/False Positive",
+}
+ALLOWED_ACTIONS_RECOMMENDED = {"Monitor", "Verify", "Block", "Notice", "Other"}
+VERIFIED_FOR_APPROVAL_STATUSES = {"Confirmed", "Modified"}
+
+
 class OfficerReviewRequest(BaseModel):
     officer_id: str = "SI_CyberCrime_TN01"
-    verification_status: str  # Confirmed | Rejected | Requires Further Examination | Benign/False Positive
+    verification_status: str  # Confirmed | Modified | Rejected | Requires Further Examination | Benign/False Positive
     final_category: Optional[str] = None
     confirmed_flag_ids: List[str] = []
     rejected_flag_ids: List[str] = []
     remarks: str = ""
     action_recommended: str = "Notice"  # Monitor | Verify | Block | Notice | Other
+    attached_evidence: List[dict] = []
+
+
+def _apply_flag_decisions(
+    flags: Optional[List[dict]],
+    confirmed_ids: List[str],
+    rejected_ids: List[str],
+    actor_id: str,
+    verified_at_iso: str,
+) -> List[dict]:
+    updated: List[dict] = []
+    for raw_flag in flags or []:
+        if not isinstance(raw_flag, dict):
+            continue
+        f = dict(raw_flag)
+        fid = f.get("rule_id") or f.get("flag_id") or f.get("id")
+        if fid in confirmed_ids:
+            f["officer_confirmed"] = True
+            f["verified_by"] = actor_id
+            f["verified_at"] = verified_at_iso
+        elif fid in rejected_ids:
+            f["officer_confirmed"] = False
+            f["verified_by"] = actor_id
+            f["verified_at"] = verified_at_iso
+        updated.append(f)
+    return updated
+
 
 @app.post("/api/assessments/{assessment_id}/verify")
 def verify_assessment(
     assessment_id: str,
     review: OfficerReviewRequest,
-    current_user: dict = Depends(require_roles("investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("assessments:modify")),
+    _: None = Depends(rate_limit("assessment_write", 30, 60)),
 ):
+    if review.verification_status not in ALLOWED_VERIFICATION_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid verification_status '{review.verification_status}'. Allowed: {', '.join(sorted(ALLOWED_VERIFICATION_STATUSES))}.",
+        )
+    if review.action_recommended not in ALLOWED_ACTIONS_RECOMMENDED:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid action_recommended '{review.action_recommended}'. Allowed: {', '.join(sorted(ALLOWED_ACTIONS_RECOMMENDED))}.",
+        )
+    if review.verification_status == "Modified" and not (review.final_category or "").strip():
+        raise HTTPException(status_code=400, detail="Modifying classification requires a non-empty final_category.")
+
+    actor_id = current_user["officer_id"]
+    now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -663,15 +883,60 @@ def verify_assessment(
             if not existing:
                 raise HTTPException(status_code=404, detail="Assessment not found")
 
-            final_cat = review.final_category or existing["ai_fraud_type"]
+            final_cat = (review.final_category or "").strip() or existing.get("ai_fraud_type")
+            web_flags = _apply_flag_decisions(
+                existing.get("website_red_flags"),
+                review.confirmed_flag_ids,
+                review.rejected_flag_ids,
+                actor_id,
+                now_iso,
+            )
+            pay_flags = _apply_flag_decisions(
+                existing.get("payment_red_flags"),
+                review.confirmed_flag_ids,
+                review.rejected_flag_ids,
+                actor_id,
+                now_iso,
+            )
 
-            # Update per-flag officer confirmation booleans
-            web_flags = existing["website_red_flags"] or []
-            for f in web_flags:
-                if f["rule_id"] in review.confirmed_flag_ids:
-                    f["officer_confirmed"] = True
-                elif f["rule_id"] in review.rejected_flag_ids:
-                    f["officer_confirmed"] = False
+            attachments = list(existing.get("evidence_attachments") or [])
+            for item in review.attached_evidence or []:
+                if isinstance(item, dict):
+                    attachments.append({
+                        "id": str(uuid.uuid4()),
+                        "title": str(item.get("title") or item.get("filename") or "Analyst Reference")[:160],
+                        "description": str(item.get("description") or "")[:500],
+                        "evidence_source": str(item.get("evidence_source") or "analyst_review_reference")[:128],
+                        "sha256": item.get("sha256"),
+                        "reference_url": item.get("reference_url"),
+                        "attached_by": actor_id,
+                        "attached_at_utc": now_iso,
+                    })
+
+            history = list(existing.get("verification_history") or [])
+            history.append({
+                "actor": actor_id,
+                "role": current_user["role"],
+                "previous_status": existing.get("officer_verification_status"),
+                "new_status": review.verification_status,
+                "previous_category": existing.get("officer_final_category") or existing.get("ai_fraud_type"),
+                "new_category": final_cat,
+                "confirmed_flag_ids": list(review.confirmed_flag_ids),
+                "rejected_flag_ids": list(review.rejected_flag_ids),
+                "remarks": review.remarks,
+                "timestamp_utc": now_iso,
+            })
+
+            # Reset prior Nodal approval whenever assessment moves out of verified state or changes category
+            old_cat = existing.get("officer_final_category") or existing.get("ai_fraud_type")
+            should_reset_nodal = (
+                review.verification_status not in VERIFIED_FOR_APPROVAL_STATUSES
+                or (final_cat != old_cat and existing.get("nodal_approval_status") == "Approved")
+            )
+            nodal_status = "Pending" if should_reset_nodal else (existing.get("nodal_approval_status") or "Pending")
+            nodal_by = None if should_reset_nodal else existing.get("nodal_approved_by")
+            nodal_at = None if should_reset_nodal else existing.get("nodal_approved_at")
+            nodal_rem = None if should_reset_nodal else existing.get("nodal_remarks")
 
             cur.execute(
                 """
@@ -681,8 +946,15 @@ def verify_assessment(
                     officer_remarks = %s,
                     action_recommended = %s,
                     website_red_flags = %s,
+                    payment_red_flags = %s,
+                    evidence_attachments = %s,
+                    verification_history = %s,
                     verified_by = %s,
-                    verified_at = NOW()
+                    verified_at = NOW(),
+                    nodal_approval_status = %s,
+                    nodal_approved_by = %s,
+                    nodal_approved_at = %s,
+                    nodal_remarks = %s
                 WHERE id = %s
                 """,
                 (
@@ -691,7 +963,14 @@ def verify_assessment(
                     review.remarks,
                     review.action_recommended,
                     json.dumps(web_flags),
-                    review.officer_id,
+                    json.dumps(pay_flags),
+                    json.dumps(attachments, default=str),
+                    json.dumps(history, default=str),
+                    actor_id,
+                    nodal_status,
+                    nodal_by,
+                    nodal_at,
+                    nodal_rem,
                     assessment_id,
                 ),
             )
@@ -699,7 +978,7 @@ def verify_assessment(
             # Record in Feedback-Based Learning table (NEVER unverified auto-retraining)
             decision = (
                 "False_Positive" if review.verification_status == "Benign/False Positive"
-                else ("Modify" if review.final_category and review.final_category != existing["ai_fraud_type"] else review.verification_status)
+                else ("Modify" if (review.verification_status == "Modified" or (review.final_category and review.final_category != existing.get("ai_fraud_type"))) else review.verification_status)
             )
             cur.execute(
                 """
@@ -708,30 +987,155 @@ def verify_assessment(
                 """,
                 (
                     assessment_id,
-                    review.officer_id,
+                    actor_id,
                     decision,
-                    existing["ai_fraud_type"],
+                    existing.get("ai_fraud_type"),
                     final_cat,
                     review.rejected_flag_ids,
                     review.remarks,
                 ),
             )
 
-            cur.execute(
-                """
-                INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (
-                    review.officer_id,
-                    "OFFICER_VERIFICATION",
-                    "risk_assessment",
-                    assessment_id,
-                    json.dumps({"status": review.verification_status, "final_category": final_cat}),
-                ),
+            record_audit_event(
+                conn,
+                actor=actor_id,
+                action="OFFICER_VERIFICATION",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={
+                    "previous_status": existing.get("officer_verification_status"),
+                    "status": review.verification_status,
+                    "final_category": final_cat,
+                    "confirmed_flag_ids": review.confirmed_flag_ids,
+                    "rejected_flag_ids": review.rejected_flag_ids,
+                    "attachments_added": len(review.attached_evidence or []),
+                    "nodal_approval_reset": should_reset_nodal,
+                    "role": current_user["role"],
+                },
             )
         conn.commit()
-        return {"status": "verified", "assessment_id": assessment_id, "final_category": final_cat}
+        return {
+            "status": "verified",
+            "verification_status": review.verification_status,
+            "assessment_id": assessment_id,
+            "final_category": final_cat,
+            "verified_by": actor_id,
+            "confirmed_flag_ids": review.confirmed_flag_ids,
+            "rejected_flag_ids": review.rejected_flag_ids,
+            "nodal_approval_status": nodal_status,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/assessments/{assessment_id}/evidence")
+async def attach_assessment_evidence(
+    assessment_id: str,
+    file: UploadFile = File(...),
+    description: str = Form(""),
+    evidence_source: str = Form("analyst_attachment"),
+    current_user: dict = Depends(require_permissions("evidence:attach")),
+    _: None = Depends(rate_limit("assessment_write", 30, 60)),
+):
+    """Attach supporting evidence artifact safely to an assessment with SHA-256 and audit logging."""
+    clean_name, data = await read_and_validate_upload(
+        file,
+        {".png", ".jpg", ".jpeg", ".pdf", ".txt", ".json"},
+    )
+    sha256 = compute_bytes_sha256(data)
+    stored_name = f"att_{assessment_id[:8]}_{uuid.uuid4().hex[:8]}_{clean_name}"
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = safe_resolve_under_dir(EVIDENCE_DIR, stored_name, {".png", ".jpg", ".jpeg", ".pdf", ".txt", ".json"})
+
+    actor_id = current_user["officer_id"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, evidence_attachments FROM risk_assessments WHERE id = %s", (assessment_id,))
+            existing = cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Assessment not found")
+
+            target_path.write_bytes(data)
+            attachment_entry = {
+                "id": str(uuid.uuid4()),
+                "filename": stored_name,
+                "original_filename": clean_name,
+                "sha256": sha256,
+                "size_bytes": len(data),
+                "description": description[:500],
+                "evidence_source": (evidence_source or "analyst_attachment")[:128],
+                "download_url": f"/api/evidence/{stored_name}",
+                "attached_by": actor_id,
+                "attached_at_utc": now_iso,
+            }
+            attachments = list(existing.get("evidence_attachments") or [])
+            attachments.append(attachment_entry)
+            cur.execute(
+                "UPDATE risk_assessments SET evidence_attachments = %s WHERE id = %s",
+                (json.dumps(attachments, default=str), assessment_id),
+            )
+            record_audit_event(
+                conn,
+                actor=actor_id,
+                action="EVIDENCE_ATTACHED",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={
+                    "filename": stored_name,
+                    "sha256": sha256,
+                    "evidence_source": attachment_entry["evidence_source"],
+                    "role": current_user["role"],
+                },
+            )
+        conn.commit()
+        return {"status": "attached", "assessment_id": assessment_id, "attachment": attachment_entry}
+    finally:
+        conn.close()
+
+
+@app.get("/api/assessments/{assessment_id}/evidence-manifest")
+def get_assessment_evidence_manifest(
+    assessment_id: str,
+    current_user: dict = Depends(require_permissions("evidence:read")),
+):
+    """Retrieve deterministic evidence manifest, attachments, failed-access preservation status, and audit trail."""
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT r.id AS assessment_id, r.evidence_id, r.evidence_attachments,
+                       c.ncrp_complaint_id, i.normalized_value AS domain,
+                       e.original_url, e.final_url, e.http_status, e.redirect_chain,
+                       e.capture_failure_reason, e.page_title, e.visible_text,
+                       e.evidence_source, e.complaint_reference, e.payment_findings,
+                       e.manifest, e.manifest_sha256, e.screenshot_path, e.screenshot_sha256,
+                       e.html_path, e.html_sha256, e.prev_record_hash, e.record_hash, e.captured_at
+                FROM risk_assessments r
+                JOIN indicators i ON i.id = r.indicator_id
+                JOIN complaints c ON c.id = i.complaint_id
+                LEFT JOIN evidence_vault e ON e.id = r.evidence_id
+                WHERE r.id = %s
+                """,
+                (assessment_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Assessment not found")
+            record_audit_event(
+                conn,
+                actor=current_user["officer_id"],
+                action="EVIDENCE_MANIFEST_REVIEWED",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={"evidence_id": str(row["evidence_id"]) if row.get("evidence_id") else None, "role": current_user["role"]},
+            )
+        conn.commit()
+        data = dict(row)
+        data["custody_disclaimer"] = CHAIN_OF_CUSTODY_DISCLAIMER
+        return data
     finally:
         conn.close()
 
@@ -742,7 +1146,8 @@ class NodalApprovalRequest(BaseModel):
 @app.post("/api/assessments/{assessment_id}/generate-legal")
 def generate_legal_pack(
     assessment_id: str,
-    current_user: dict = Depends(require_roles("investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("notices:generate")),
+    _: None = Depends(rate_limit("legal", 30, 60)),
 ):
     conn = get_db_conn()
     try:
@@ -751,7 +1156,8 @@ def generate_legal_pack(
                 """
                 SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, i.normalized_value AS domain,
                        e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
-                       e.domain_intel, e.screenshot_sha256, e.html_sha256,
+                       e.domain_intel, e.evidence_source, e.complaint_reference, e.payment_findings,
+                       e.manifest, e.manifest_sha256, e.screenshot_sha256, e.html_sha256,
                        e.prev_record_hash, e.record_hash, e.captured_at
                 FROM risk_assessments r
                 JOIN indicators i ON i.id = r.indicator_id
@@ -765,11 +1171,18 @@ def generate_legal_pack(
             if not rec:
                 raise HTTPException(status_code=404, detail="Assessment not found")
 
-            # Enforce Human-in-the-Loop Gate (Req o & Section D)
-            if rec["officer_verification_status"] != "Confirmed":
+            # Enforce Human-in-the-Loop Verification Gate before any statutory draft generation
+            if rec.get("officer_verification_status") not in VERIFIED_FOR_APPROVAL_STATUSES:
                 raise HTTPException(
                     status_code=403,
-                    detail="Human-in-the-Loop Gate: Investigating Officer must confirm this assessment before generating statutory drafts.",
+                    detail="Human Verification Gate: Assessment must be Confirmed/Modified by an authorised reviewer before generating statutory drafts.",
+                )
+
+            # Enforce Nodal Officer Approval Gate before generating enforcement-ready draft notices
+            if rec.get("nodal_approval_status") != "Approved":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Nodal Approval Gate: Authorised Nodal Officer (DIG) approval is required before generating final enforcement-ready draft notices.",
                 )
 
             cur.execute(
@@ -784,9 +1197,9 @@ def generate_legal_pack(
             )
             linked_rows = cur.fetchall()
 
-            dom_intel = rec["domain_intel"] or {}
+            dom_intel = rec.get("domain_intel") or {}
             payload = dict(rec)
-            payload["final_category"] = rec["officer_final_category"] or rec["ai_fraud_type"]
+            payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
             payload["hosting_ip"] = dom_intel.get("ip")
             payload["registrar"] = dom_intel.get("registrar")
             payload["asn"] = dom_intel.get("asn")
@@ -799,21 +1212,45 @@ def generate_legal_pack(
             sec63_path = generate_section_63_bsa_certificate(payload)
             sec94_path = generate_section_94_bnss_notice(payload)
             bnss_path = generate_bnss_freeze_draft(payload)
-            sec79_path = None
-            sec79_status = "Pending Nodal Officer (DIG) Approval"
-            if rec.get("nodal_approval_status") == "Approved":
-                sec79_path = generate_section_79_notice(payload)
-                sec79_status = f"Approved by {rec.get('nodal_approved_by')}"
+            sec79_path = generate_section_79_notice(payload)
+            sec79_status = f"Approved by {rec.get('nodal_approved_by')} (Draft Only — Not Auto-Submitted)"
+
+            def _pdf_companion(p: Optional[str]) -> Optional[str]:
+                return (os.path.splitext(p)[0] + ".pdf") if p else None
+
+            record_audit_event(
+                conn,
+                actor=current_user["officer_id"],
+                action="LEGAL_DOCS_GENERATED",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={
+                    "role": current_user["role"],
+                    "domain": rec["domain"],
+                    "sec79_included": bool(sec79_path),
+                    "draft_only": True,
+                    "auto_submitted": False,
+                },
+            )
+            conn.commit()
 
             return {
-                "human_in_the_loop_verified_by": rec["verified_by"],
+                "draft_status": "DRAFT FOR AUTHORISED LEGAL REVIEW",
+                "auto_submitted": False,
+                "auto_blocking_initiated": False,
+                "human_in_the_loop_verified_by": rec.get("verified_by"),
                 "nodal_approval_status": rec.get("nodal_approval_status") or "Pending",
+                "nodal_approved_by": rec.get("nodal_approved_by"),
                 "section_79_3b_status": sec79_status,
                 "generated_documents": {
                     "section_79_3b_notice": sec79_path,
+                    "section_79_3b_notice_pdf": _pdf_companion(sec79_path),
                     "section_63_4c_bsa_certificate": sec63_path,
+                    "section_63_4c_bsa_certificate_pdf": _pdf_companion(sec63_path),
                     "section_94_bnss_notice": sec94_path,
+                    "section_94_bnss_notice_pdf": _pdf_companion(sec94_path),
                     "optional_bnss_freeze_draft": bnss_path,
+                    "optional_bnss_freeze_draft_pdf": _pdf_companion(bnss_path),
                 },
             }
     finally:
@@ -823,10 +1260,13 @@ def generate_legal_pack(
 def approve_sec79_takedown(
     assessment_id: str,
     approval: NodalApprovalRequest,
-    current_user: dict = Depends(require_roles("nodal_officer")),
+    current_user: dict = Depends(require_permissions("approvals:manage")),
+    _: None = Depends(rate_limit("approval", 20, 60)),
 ):
-    """Nodal Officer (DIG) final approval gate for issuing Sec 79(3)(b) IT Act takedown notice."""
-    decision = approval.decision if approval.decision in ("Approved", "Rejected") else "Approved"
+    """Nodal Officer (DIG) final approval gate for issuing Sec 79(3)(b) IT Act draft notice."""
+    if approval.decision not in ("Approved", "Rejected"):
+        raise HTTPException(status_code=400, detail="Invalid decision. Must be 'Approved' or 'Rejected'.")
+    decision = approval.decision
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -834,7 +1274,8 @@ def approve_sec79_takedown(
                 """
                 SELECT r.*, c.ncrp_complaint_id, i.normalized_value AS domain,
                        e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
-                       e.domain_intel, e.screenshot_sha256, e.html_sha256,
+                       e.domain_intel, e.evidence_source, e.complaint_reference, e.payment_findings,
+                       e.manifest, e.manifest_sha256, e.screenshot_sha256, e.html_sha256,
                        e.prev_record_hash, e.record_hash, e.captured_at
                 FROM risk_assessments r
                 JOIN indicators i ON i.id = r.indicator_id
@@ -848,10 +1289,10 @@ def approve_sec79_takedown(
             if not rec:
                 raise HTTPException(status_code=404, detail="Assessment not found")
 
-            if rec["officer_verification_status"] != "Confirmed":
+            if rec.get("officer_verification_status") not in VERIFIED_FOR_APPROVAL_STATUSES:
                 raise HTTPException(
                     status_code=403,
-                    detail="Human-in-the-Loop Gate: Investigating Officer must confirm this assessment before Nodal takedown approval.",
+                    detail="Human-in-the-Loop Gate: Reviewer must confirm/modify this assessment before Nodal takedown approval.",
                 )
 
             approver = current_user["officer_id"]
@@ -866,42 +1307,46 @@ def approve_sec79_takedown(
                 """,
                 (decision, approver, approval.remarks, assessment_id),
             )
-            cur.execute(
-                """
-                INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (
-                    approver,
-                    "NODAL_TAKEDOWN_APPROVAL",
-                    "risk_assessment",
-                    assessment_id,
-                    json.dumps({"decision": decision, "remarks": approval.remarks}),
-                ),
+            record_audit_event(
+                conn,
+                actor=approver,
+                action="NODAL_TAKEDOWN_APPROVAL",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={"decision": decision, "remarks": approval.remarks, "role": current_user["role"]},
             )
         conn.commit()
 
         sec79_path = None
+        sec79_pdf_path = None
         if decision == "Approved":
-            dom_intel = rec["domain_intel"] or {}
+            dom_intel = rec.get("domain_intel") or {}
             payload = dict(rec)
-            payload["final_category"] = rec["officer_final_category"] or rec["ai_fraud_type"]
+            payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
             payload["hosting_ip"] = dom_intel.get("ip")
             payload["registrar"] = dom_intel.get("registrar")
-            payload["verified_by"] = f"{rec['verified_by']} | Nodal Approver: {approver}"
+            payload["asn"] = dom_intel.get("asn")
+            payload["hosting_provider"] = dom_intel.get("hosting_provider")
+            payload["nodal_approval_status"] = "Approved"
+            payload["nodal_approved_by"] = approver
+            payload["nodal_remarks"] = approval.remarks
             sec79_path = generate_section_79_notice(payload)
+            sec79_pdf_path = (os.path.splitext(sec79_path)[0] + ".pdf") if sec79_path else None
 
         return {
             "status": decision,
+            "draft_status": "DRAFT FOR AUTHORISED LEGAL REVIEW",
+            "auto_submitted": False,
+            "auto_blocking_initiated": False,
             "nodal_approved_by": approver,
             "section_79_3b_notice": sec79_path,
+            "section_79_3b_notice_pdf": sec79_pdf_path,
         }
     finally:
         conn.close()
 
-@app.get("/api/export/consolidated")
-def export_24_column_consolidated():
-    """Exports the exact 24-column Section C Consolidated Record to XLSX & CSV."""
+def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optional[str] = None):
+    """Build and persist the 24-column Section C Consolidated Record to XLSX & CSV."""
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
@@ -975,48 +1420,122 @@ def export_24_column_consolidated():
             })
 
         df = pd.DataFrame(records)
-        os.makedirs("datasets", exist_ok=True)
-        xlsx_path = "datasets/Kaaval_AI_24Col_Consolidated_Report.xlsx"
-        csv_path = "datasets/Kaaval_AI_24Col_Consolidated_Report.csv"
+        DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+        xlsx_path = DATASETS_DIR / "Kaaval_AI_24Col_Consolidated_Report.xlsx"
+        csv_path = DATASETS_DIR / "Kaaval_AI_24Col_Consolidated_Report.csv"
         df.to_excel(xlsx_path, index=False)
         df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+
+        if actor_id:
+            record_audit_event(
+                conn,
+                actor=actor_id,
+                action="CONSOLIDATED_EXPORT",
+                entity_type="export",
+                details={"role": actor_role, "rows_exported": len(df)},
+            )
+            conn.commit()
 
         return {
             "columns_count": len(df.columns),
             "rows_exported": len(df),
-            "xlsx_path": xlsx_path,
-            "csv_path": csv_path,
+            "xlsx_path": str(xlsx_path),
+            "csv_path": str(csv_path),
         }
     finally:
         conn.close()
-import yaml
-from fastapi.staticfiles import StaticFiles
 
-os.makedirs("evidence_store", exist_ok=True)
-app.mount("/evidence", StaticFiles(directory="evidence_store"), name="evidence")
+
+@app.get("/api/export/consolidated")
+def export_24_column_consolidated(current_user: dict = Depends(require_permissions("exports:read"))):
+    """Exports the exact 24-column Section C Consolidated Record to XLSX & CSV."""
+    return _build_consolidated_export(actor_id=current_user["officer_id"], actor_role=current_user["role"])
+
+
+EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@app.get("/api/evidence/{filename}")
+def get_evidence_artifact(
+    filename: str,
+    current_user: dict = Depends(require_permissions("evidence:read")),
+):
+    target = safe_resolve_under_dir(EVIDENCE_DIR, filename, {".png", ".jpg", ".jpeg", ".html", ".pdf", ".txt", ".json"})
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Evidence artifact not found")
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="EVIDENCE_ACCESSED",
+        entity_type="evidence_artifact",
+        details={"filename": target.name, "role": current_user["role"]},
+    )
+    ext = target.suffix.lower()
+    if ext == ".html":
+        return FileResponse(target, media_type="text/html; charset=utf-8")
+    if ext in (".pdf", ".txt", ".json"):
+        return FileResponse(target, filename=target.name)
+    return FileResponse(target)
+
 
 @app.get("/api/dashboard/stats")
-def get_dashboard_stats():
+def get_dashboard_stats(current_user: dict = Depends(require_permissions("investigations:read"))):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS cnt FROM complaints")
             complaints_cnt = cur.fetchone()["cnt"]
+            cur.execute("SELECT COUNT(*) AS cnt FROM indicators")
+            extracted_indicators_cnt = cur.fetchone()["cnt"]
+            cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT normalized_value FROM indicators WHERE indicator_type = 'domain') d")
+            unique_domains_cnt = cur.fetchone()["cnt"]
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM (
+                    SELECT normalized_value
+                    FROM indicators
+                    WHERE indicator_type = 'domain'
+                    GROUP BY normalized_value
+                    HAVING COUNT(DISTINCT complaint_id) > 1
+                        OR BOOL_OR(correlation_status IN ('Previously Reported', 'Correlated', 'Syndicate', 'Repeated'))
+                ) prev_doms
+                """
+            )
+            previously_reported_cnt = cur.fetchone()["cnt"]
+            cur.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM (
+                    SELECT DISTINCT LOWER(indicator_value) AS val
+                    FROM blacklist_entries
+                    WHERE status IN ('Confirmed Blacklisted', 'Reported', 'Suspected', 'blacklisted')
+                ) bl
+                """
+            )
+            blacklisted_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments")
             assessments_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE risk_level IN ('Critical', 'High')")
             high_risk_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE officer_verification_status = 'Confirmed'")
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE officer_verification_status IN ('Confirmed', 'Modified')")
             verified_cnt = cur.fetchone()["cnt"]
+            cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments WHERE officer_verification_status IN ('Pending', 'Requires Further Examination')")
+            pending_verification_cnt = cur.fetchone()["cnt"]
+            cur.execute("SELECT COUNT(*) AS cnt FROM domain_monitor_alerts WHERE acknowledged = FALSE")
+            monitoring_alerts_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM evidence_vault WHERE screenshot_sha256 IS NOT NULL")
             real_screenshots_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(DISTINCT receiver_account) AS cnt FROM transactions WHERE flagged_for_investigation = TRUE")
+            cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT receiver_account FROM transactions WHERE flagged_for_investigation = TRUE) m")
             flagged_accounts_cnt = cur.fetchone()["cnt"]
         return {
             "total_complaints": complaints_cnt,
+            "extracted_indicators": extracted_indicators_cnt,
+            "unique_domains": unique_domains_cnt,
+            "previously_reported_domains": previously_reported_cnt,
+            "blacklisted_indicators": blacklisted_cnt,
             "domains_assessed": assessments_cnt,
             "critical_high_risk": high_risk_cnt,
             "officer_verified": verified_cnt,
+            "pending_verification": pending_verification_cnt,
+            "monitoring_alerts": monitoring_alerts_cnt,
             "hashed_screenshots": real_screenshots_cnt,
             "flagged_mule_accounts": flagged_accounts_cnt,
             "zone_a_status": "Online (Offline-First Core)",
@@ -1026,17 +1545,22 @@ def get_dashboard_stats():
         conn.close()
 
 @app.get("/api/assessments/{assessment_id}")
-def get_assessment_detail(assessment_id: str):
+def get_assessment_detail(
+    assessment_id: str,
+    current_user: dict = Depends(require_permissions("investigations:read")),
+):
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT r.*, c.ncrp_complaint_id, COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', to_jsonb(c)->>'detected_language', 'EN/TA/Tanglish') AS language_tag, c.raw_narrative,
+                SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', to_jsonb(c)->>'detected_language', 'EN/TA/Tanglish') AS language_tag, c.raw_narrative,
                        i.normalized_value AS domain, i.correlation_status,
                        e.original_url, e.final_url, e.http_status, e.redirect_chain,
                        e.capture_failure_reason, e.page_title, e.visible_text,
                        e.detected_elements, e.domain_intel,
+                       e.evidence_source, e.complaint_reference, e.payment_findings,
+                       e.manifest, e.manifest_sha256,
                        e.screenshot_path, e.screenshot_sha256,
                        e.html_path, e.html_sha256, e.prev_record_hash, e.record_hash, e.captured_at
                 FROM risk_assessments r
@@ -1052,14 +1576,47 @@ def get_assessment_detail(assessment_id: str):
                 raise HTTPException(status_code=404, detail="Assessment not found")
             data = dict(row)
             sp = data.get("screenshot_path")
-            data["screenshot_url"] = f"/evidence/{os.path.basename(sp)}" if (sp and os.path.exists(sp)) else None
+            sp_name = os.path.basename(sp) if sp else None
+            resolved_sp = (EVIDENCE_DIR / sp_name).resolve() if sp_name else None
+            data["screenshot_url"] = (
+                f"/api/evidence/{sp_name}"
+                if (resolved_sp and resolved_sp.parent == EVIDENCE_DIR.resolve() and resolved_sp.is_file())
+                else None
+            )
+            data["custody_disclaimer"] = CHAIN_OF_CUSTODY_DISCLAIMER
+            try:
+                data["threat_intel"] = lookup_threat_intelligence(conn, data["domain"], indicator_type="domain")
+            except Exception:
+                data["threat_intel"] = {"status": "Unknown", "matches": []}
+            linked_inds = []
+            if data.get("complaint_uuid"):
+                cur.execute(
+                    """
+                    SELECT indicator_type, normalized_value, correlation_status, first_seen
+                    FROM indicators
+                    WHERE complaint_id = %s
+                    ORDER BY indicator_type ASC, first_seen ASC
+                    """,
+                    (data["complaint_uuid"],),
+                )
+                linked_inds = [dict(r) for r in cur.fetchall()]
+            data["linked_indicators"] = linked_inds
+            record_audit_event(
+                conn,
+                actor=current_user["officer_id"],
+                action="EVIDENCE_REVIEWED",
+                entity_type="risk_assessment",
+                entity_id=assessment_id,
+                details={"evidence_id": str(data["evidence_id"]) if data.get("evidence_id") else None, "role": current_user["role"]},
+            )
+            conn.commit()
             return data
     finally:
         conn.close()
 
 @app.get("/api/rules")
-def get_rules_yaml():
-    with open("config/rules.yaml", "r", encoding="utf-8") as f:
+def get_rules_yaml(current_user: dict = Depends(require_permissions("monitoring:read"))):
+    with open(RULES_FILE, "r", encoding="utf-8") as f:
         raw = f.read()
     return {"raw_yaml": raw, "parsed": yaml.safe_load(raw)}
 
@@ -1070,7 +1627,8 @@ class RulesUpdateRequest(BaseModel):
 @app.post("/api/rules")
 def update_rules_yaml(
     req: RulesUpdateRequest,
-    current_user: dict = Depends(require_roles("nodal_officer")),
+    current_user: dict = Depends(require_permissions("policy:configure")),
+    _: None = Depends(rate_limit("config_write", 20, 60)),
 ):
     try:
         parsed = yaml.safe_load(req.raw_yaml)
@@ -1079,134 +1637,202 @@ def update_rules_yaml(
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"YAML Validation Failed: {e}")
 
-    with open("config/rules.yaml", "w", encoding="utf-8") as f:
+    with open(RULES_FILE, "w", encoding="utf-8") as f:
         f.write(req.raw_yaml)
 
+    actor_id = current_user["officer_id"]
     conn = get_db_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO audit_log (actor, action, entity_type, details) VALUES (%s, %s, %s, %s)",
-                (req.officer_id, "RULES_YAML_UPDATED", "config", json.dumps({"thresholds": parsed["thresholds"]})),
-            )
+        record_audit_event(
+            conn,
+            actor=actor_id,
+            action="RULES_YAML_UPDATED",
+            entity_type="config",
+            details={"thresholds": parsed["thresholds"], "role": current_user["role"]},
+        )
         conn.commit()
     finally:
         conn.close()
-    return {"status": "updated", "thresholds": parsed["thresholds"]}
+    return {"status": "updated", "thresholds": parsed["thresholds"], "updated_by": actor_id}
 
 @app.get("/api/download/legal/{filename}")
-def download_legal_doc(filename: str):
-    safe = os.path.basename(filename)
-    path = os.path.join("templates", "generated", safe)
-    if not os.path.exists(path):
+def download_legal_doc(
+    filename: str,
+    current_user: dict = Depends(require_permissions("notices:generate")),
+):
+    path = safe_resolve_under_dir(LEGAL_DIR, filename, {".docx", ".pdf"})
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="Document not found")
-    return FileResponse(path, filename=safe)
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="LEGAL_DOC_DOWNLOAD",
+        entity_type="legal_document",
+        details={"filename": path.name, "role": current_user["role"]},
+    )
+    media_type = (
+        "application/pdf"
+        if path.suffix.lower() == ".pdf"
+        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    return FileResponse(path, filename=path.name, media_type=media_type)
 
 @app.get("/api/download/report")
-def download_consolidated_xlsx():
-    export_24_column_consolidated()
-    path = "datasets/Kaaval_AI_24Col_Consolidated_Report.xlsx"
-    return FileResponse(path, filename="Kaaval_AI_24Col_Consolidated_Report.xlsx")
-@app.get("/api/vault/verify-chain")
-def verify_evidence_chain():
-    """Cryptographically verifies append-only hash-chain & on-disk SHA-256 integrity (Req n)."""
-    import hashlib
-    from backend.app.agents.zone_b_client import compute_evidence_record_hash
+def download_consolidated_xlsx(current_user: dict = Depends(require_permissions("exports:read"))):
+    res = _build_consolidated_export(actor_id=current_user["officer_id"], actor_role=current_user["role"])
+    return FileResponse(res["xlsx_path"], filename="Kaaval_AI_24Col_Consolidated_Report.xlsx")
 
+@app.get("/api/vault/verify-chain")
+def verify_evidence_chain(current_user: dict = Depends(require_permissions("evidence:verify"))):
+    """Cryptographically verifies append-only hash-chain, deterministic manifests & on-disk SHA-256 integrity."""
     conn = get_db_conn()
     try:
-        with conn.cursor() as cur:
-            cur.execute("""
-                SELECT id, indicator_id, original_url, final_url, http_status,
-                       redirect_chain, capture_failure_reason, page_title,
-                       visible_text, detected_elements, domain_intel,
-                       screenshot_path, screenshot_sha256, html_path, html_sha256,
-                       prev_record_hash, record_hash, captured_at
-                FROM evidence_vault
-                ORDER BY captured_at ASC, id ASC
-            """)
-            rows = cur.fetchall()
-
-        chain_valid = True
-        disk_files_verified = 0
-        tampered_records = []
-
-        for idx, r in enumerate(rows):
-            rec_id = str(r["id"])
-            if idx > 0 and r["prev_record_hash"] != rows[idx - 1]["record_hash"]:
-                chain_valid = False
-                tampered_records.append({
-                    "id": rec_id,
-                    "reason": "Broken prev_record_hash linkage",
-                })
-
-            expected_hash = compute_evidence_record_hash(
-                prev_record_hash=r["prev_record_hash"],
-                indicator_id=str(r["indicator_id"]) if r["indicator_id"] else None,
-                original_url=r["original_url"],
-                final_url=r["final_url"],
-                http_status=r["http_status"],
-                redirect_chain=r["redirect_chain"] or [],
-                capture_failure_reason=r["capture_failure_reason"],
-                page_title=r["page_title"],
-                visible_text=r["visible_text"] or "",
-                detected_elements=r["detected_elements"] or {},
-                domain_intel=r["domain_intel"] or {},
-                screenshot_path=r["screenshot_path"],
-                screenshot_sha256=r["screenshot_sha256"],
-                html_path=r["html_path"],
-                html_sha256=r["html_sha256"],
-                captured_at=r["captured_at"],
-            )
-            if expected_hash != r["record_hash"]:
-                chain_valid = False
-                tampered_records.append({
-                    "id": rec_id,
-                    "reason": "Payload SHA-256 digest mismatch",
-                })
-
-            for path_col, hash_col, label in (
-                ("screenshot_path", "screenshot_sha256", "Screenshot"),
-                ("html_path", "html_sha256", "HTML"),
-            ):
-                fp = r[path_col]
-                expected_fp_hash = r[hash_col]
-                if fp and expected_fp_hash:
-                    if not os.path.exists(fp):
-                        chain_valid = False
-                        tampered_records.append({"id": rec_id, "file": fp, "reason": f"{label} artifact missing on disk"})
-                    else:
-                        h = hashlib.sha256()
-                        with open(fp, "rb") as f:
-                            for chunk in iter(lambda: f.read(65536), b""):
-                                h.update(chunk)
-                        if h.hexdigest() != expected_fp_hash:
-                            chain_valid = False
-                            tampered_records.append({"id": rec_id, "file": fp, "reason": f"{label} disk SHA-256 mismatch"})
-                        elif path_col == "screenshot_path":
-                            disk_files_verified += 1
-
-        return {
-            "chain_integrity": "INTACT" if chain_valid else "TAMPERED",
-            "total_vault_records": len(rows),
-            "disk_artifacts_verified": disk_files_verified,
-            "tampered_records": tampered_records,
-        }
+        report = verify_evidence_vault_integrity(conn)
+        record_audit_event(
+            conn,
+            actor=current_user["officer_id"],
+            action="EVIDENCE_CHAIN_VERIFIED",
+            entity_type="evidence_vault",
+            details={
+                "chain_integrity": report["chain_integrity"],
+                "total_vault_records": report["total_vault_records"],
+                "tamper_detected": report["tamper_detected"],
+                "role": current_user["role"],
+            },
+        )
+        conn.commit()
+        return report
     finally:
         conn.close()
+
+class MonitorConfigUpdateRequest(BaseModel):
+    enabled: Optional[bool] = None
+    interval_seconds: Optional[int] = None
+    max_domains_per_cycle: Optional[int] = None
+    rate_limit_delay_ms: Optional[int] = None
+    request_timeout_seconds: Optional[int] = None
+    domain: Optional[str] = None
+
+
+@app.get("/api/monitor/config")
+def get_monitor_config_endpoint(
+    domain: Optional[str] = Query(None),
+    current_user: dict = Depends(require_permissions("monitoring:read")),
+):
+    """Return global (and optional domain-specific) database-backed monitoring configuration."""
+    return {
+        "active_config": get_monitoring_config(domain=domain),
+        "all_configs": list_monitoring_configs(),
+    }
+
+
+@app.put("/api/monitor/config")
+@app.post("/api/monitor/config")
+def update_monitor_config_endpoint(
+    req: MonitorConfigUpdateRequest,
+    current_user: dict = Depends(require_permissions("monitoring:configure")),
+    _: None = Depends(rate_limit("config_write", 20, 60)),
+):
+    """Enable, disable, or tune periodic monitoring intervals and limits (Analyst, Admin, Nodal Officer)."""
+    try:
+        saved = update_monitoring_config(
+            enabled=req.enabled,
+            interval_seconds=req.interval_seconds,
+            max_domains_per_cycle=req.max_domains_per_cycle,
+            rate_limit_delay_ms=req.rate_limit_delay_ms,
+            request_timeout_seconds=req.request_timeout_seconds,
+            updated_by=current_user["officer_id"],
+            domain=req.domain,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"status": "updated", "config": saved}
+
+
+@app.get("/api/monitor/alerts")
+def monitoring_alerts(
+    domain: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    unacknowledged_only: bool = Query(False),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(require_permissions("monitoring:read")),
+):
+    """Return generated monitoring alerts for significant domain, DNS, SSL, payment, and blacklist changes."""
+    return list_monitoring_alerts(
+        domain=domain,
+        severity=severity,
+        unacknowledged_only=unacknowledged_only,
+        limit=limit,
+    )
+
+
+@app.post("/api/monitor/alerts/{alert_id}/acknowledge")
+def acknowledge_alert_endpoint(
+    alert_id: str,
+    current_user: dict = Depends(require_permissions("monitoring:configure")),
+    _: None = Depends(rate_limit("monitor", 30, 60)),
+):
+    updated = acknowledge_monitoring_alert(alert_id, current_user["officer_id"])
+    if not updated:
+        raise HTTPException(status_code=404, detail="Monitoring alert not found.")
+    return {"status": "acknowledged", "alert": updated}
+
+
+@app.post("/api/threat-feeds/sync")
+def sync_threat_feeds_endpoint(
+    current_user: dict = Depends(require_permissions("monitoring:configure")),
+    _: None = Depends(rate_limit("monitor", 10, 60)),
+):
+    """Synchronize configured threat intelligence feeds into `blacklist_entries` with full provenance."""
+    conn = get_db_conn()
+    try:
+        res = sync_configured_threat_feeds(conn)
+        record_audit_event(
+            conn,
+            actor=current_user["officer_id"],
+            action="THREAT_FEEDS_SYNCED",
+            entity_type="threat_intelligence",
+            details={"role": current_user["role"], "total_inserted": res["total_inserted"], "errors": res["errors"]},
+        )
+        conn.commit()
+        return res
+    finally:
+        conn.close()
+
+
+@app.get("/api/threat-intel/lookup")
+def lookup_threat_intel_endpoint(
+    indicator: str = Query(..., min_length=1, max_length=255),
+    indicator_type: str = Query("domain"),
+    current_user: dict = Depends(require_permissions("investigations:read")),
+):
+    """Lookup configured threat intelligence provenance for an indicator."""
+    conn = get_db_conn()
+    try:
+        return lookup_threat_intelligence(conn, indicator, indicator_type=indicator_type)
+    finally:
+        conn.close()
+
 
 @app.post("/api/monitor/run")
 def trigger_domain_monitoring(
     domain: Optional[str] = Query(None, description="Optional single domain to re-check"),
     limit: int = Query(25, ge=1, le=100, description="Max active/flagged domains to check"),
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("monitoring:configure")),
+    _: None = Depends(rate_limit("monitor", 10, 60)),
 ):
     """Run live Zone B drift check on active/flagged domains and store snapshots in PostgreSQL (Req p)."""
-    return run_monitoring_cycle(trigger_source="manual", domain=domain, limit=limit)
+    res = run_monitoring_cycle(trigger_source="manual", domain=domain, limit=limit)
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="MONITOR_RUN",
+        entity_type="domain_monitor",
+        details={"role": current_user["role"], "domain": domain, "limit": limit, "monitored_domains": res.get("monitored_domains")},
+    )
+    return res
 
 
 @app.get("/api/monitor/status")
-def monitoring_status():
+def monitoring_status(current_user: dict = Depends(require_permissions("monitoring:read"))):
     """Return Redis cache status, scheduler settings, and aggregate drift counts."""
     return get_monitoring_status()
 
@@ -1216,6 +1842,7 @@ def monitoring_history(
     domain: Optional[str] = Query(None),
     drift_only: bool = Query(False),
     limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(require_permissions("monitoring:read")),
 ):
     """Return historical domain monitoring snapshots and drift alerts."""
     return list_monitoring_history(domain=domain, drift_only=drift_only, limit=limit)
@@ -1223,21 +1850,29 @@ def monitoring_history(
 
 @app.post("/api/monitor/check-drift")
 def check_monitored_drift(
-    current_user: dict = Depends(require_roles("analyst", "investigating_officer", "nodal_officer")),
+    current_user: dict = Depends(require_permissions("monitoring:configure")),
+    _: None = Depends(rate_limit("monitor", 10, 60)),
 ):
     """Legacy alias delegating to the unified domain monitoring worker (Req p)."""
-    return run_monitoring_cycle(trigger_source="manual_legacy")
+    res = run_monitoring_cycle(trigger_source="manual_legacy")
+    record_audit_event_standalone(
+        actor=current_user["officer_id"],
+        action="MONITOR_RUN",
+        entity_type="domain_monitor",
+        details={"role": current_user["role"], "legacy": True, "monitored_domains": res.get("monitored_domains")},
+    )
+    return res
 
 
 @app.delete("/api/complaints/{ncrp_complaint_id:path}")
 def delete_complaint(
     ncrp_complaint_id: str,
     deleted_by: Optional[str] = None,
-    current_user: dict = Depends(require_roles("nodal_officer")),
+    current_user: dict = Depends(require_permissions("complaints:delete")),
+    _: None = Depends(rate_limit("complaint_delete", 20, 60)),
 ):
     """Deletes a complaint and all linked indicators/assessments/evidence while preserving an immutable audit_log entry."""
-    import os
-    actor_id = deleted_by or current_user["officer_id"]
+    actor_id = current_user["officer_id"]
 
     conn = get_db_conn()
     files_to_remove = []
@@ -1326,14 +1961,18 @@ def delete_complaint(
         conn.close()
 
     removed_files = 0
+    evidence_root = EVIDENCE_DIR.resolve()
     for fp in files_to_remove:
-        for candidate in (fp, os.path.join("backend", fp)):
-            if os.path.isfile(candidate):
-                try:
-                    os.remove(candidate)
-                    removed_files += 1
-                except OSError:
-                    pass
+        try:
+            candidate = safe_resolve_under_dir(evidence_root, os.path.basename(fp))
+        except HTTPException:
+            continue
+        if candidate.is_file():
+            try:
+                candidate.unlink()
+                removed_files += 1
+            except OSError:
+                pass
 
     return {
         "status": "ok",

@@ -1,20 +1,30 @@
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from backend.app.agents.correlator import check_typosquat
-from backend.app.agents.extractor import extract_indicators
+from backend.app.agents.correlator import (
+    check_typosquat,
+    correlate_infrastructure_and_redirects,
+)
+from backend.app.agents.extractor import (
+    detect_narrative_language,
+    extract_indicators_with_metadata,
+)
 from backend.app.agents.zone_b_client import fetch_zone_b_raw, save_zone_b_evidence
+from backend.app.monitoring.domain_monitor import record_initial_monitoring_snapshot
 from backend.app.scoring.risk_engine import (
-    classify_fraud_type,
+    classify_fraud_type_with_metadata,
     compute_correlation_signals,
     evaluate_dual_risk,
     extract_narrative_fraud_context,
     is_trusted_official_domain,
 )
+
+logger = logging.getLogger("kaaval.workflow")
 
 CLOAK_MARKERS = (
     "access denied",
@@ -45,9 +55,12 @@ class InvestigationState(TypedDict, total=False):
     triage: Dict[str, Any]
     zone_b: Dict[str, Any]
     correlation_signals: Dict[str, Any]
+    correlation_details: Dict[str, Any]
     is_lookalike: bool
     assessment: Dict[str, Any]
     agent_trace: List[Dict[str, Any]]
+    errors: List[str]
+    warnings: List[str]
 
 
 def _now_iso() -> str:
@@ -55,11 +68,7 @@ def _now_iso() -> str:
 
 
 def _detect_language_hint(text: str) -> str:
-    if re.search(r"[\u0B80-\u0BFF]", text or ""):
-        return "Tamil / Mixed"
-    if re.search(r"\b(?:la|nu|sonnanga|panna|anupinen|varala|aagiduchu|bro|than)\b", text or "", re.IGNORECASE):
-        return "Tanglish"
-    return "English"
+    return detect_narrative_language(text)
 
 
 def _needs_mobile_retry(zb: Dict[str, Any]) -> Optional[str]:
@@ -91,8 +100,11 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
     use_llm = bool(state.get("use_llm", True))
     conn = state["conn"]
     complaint_id = state.get("complaint_id")
+    warnings = list(state.get("warnings") or [])
 
-    extracted_items = extract_indicators(narrative, "", use_llm=use_llm)
+    extracted_items, extract_meta = extract_indicators_with_metadata(narrative, "", use_llm=use_llm)
+    if extract_meta.get("ai_error"):
+        warnings.append(f"Triage extraction AI fallback: {extract_meta['ai_error']}")
     if not extracted_items and complaint_id:
         with conn.cursor() as cur:
             cur.execute(
@@ -104,9 +116,9 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
                 for r in cur.fetchall()
             ]
 
-    lang_hint = _detect_language_hint(narrative)
+    lang_hint = extract_meta.get("language") or _detect_language_hint(narrative)
     narrative_ctx = extract_narrative_fraud_context(narrative)
-    wt_pre, ft_pre, conf_pre = classify_fraud_type(
+    cls_meta = classify_fraud_type_with_metadata(
         domain=domain,
         narrative=narrative,
         page_title="",
@@ -117,25 +129,34 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
         payment_risk_pct=0.0,
         is_lookalike=False,
         blacklist_status=state.get("blacklist_status") or "Not Found",
+        has_corroborating_evidence=False,
     )
+    wt_pre = cls_meta["website_type"]
+    ft_pre = cls_meta["fraud_type"]
+    conf_pre = cls_meta["confidence"]
 
     trace = list(state.get("agent_trace") or [])
     trace.append({
         "step": 1,
         "agent": "TriageAgent",
-        "status": "completed",
+        "status": "completed_with_fallback" if extract_meta.get("ai_fallback_used") else "completed",
         "timestamp": _now_iso(),
         "decision": (
             f"Triaged {lang_hint} complaint ({len(extracted_items)} indicator(s)); "
-            f"narrative context='{narrative_ctx}', preliminary target verdict='{ft_pre}'."
+            f"narrative context='{narrative_ctx}', preliminary target verdict='{ft_pre}' "
+            f"(uncertainty={cls_meta['ai_uncertainty']})."
         ),
         "details": {
             "language": lang_hint,
             "indicators_extracted": len(extracted_items),
+            "hallucinations_filtered": extract_meta.get("hallucinations_filtered", 0),
             "narrative_fraud_context": narrative_ctx,
             "preliminary_website_type": wt_pre,
             "preliminary_fraud_type": ft_pre,
             "preliminary_confidence": conf_pre,
+            "ai_uncertainty": cls_meta["ai_uncertainty"],
+            "ai_uncertainty_reason": cls_meta["ai_uncertainty_reason"],
+            "ai_fallback_used": bool(extract_meta.get("ai_fallback_used") or cls_meta.get("ai_fallback_used")),
             "llm_enabled": use_llm,
         },
     })
@@ -144,9 +165,13 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
         "triage": {
             "language": lang_hint,
             "indicators_count": len(extracted_items),
+            "hallucinations_filtered": extract_meta.get("hallucinations_filtered", 0),
             "narrative_fraud_context": narrative_ctx,
             "preliminary_fraud_type": ft_pre,
+            "ai_uncertainty": cls_meta["ai_uncertainty"],
+            "ai_fallback_used": bool(extract_meta.get("ai_fallback_used") or cls_meta.get("ai_fallback_used")),
         },
+        "warnings": warnings,
         "agent_trace": trace,
     }
 
@@ -225,15 +250,32 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
 
 
 def correlation_agent_node(state: InvestigationState) -> InvestigationState:
-    """Node 3: Links hosting IP clusters, repeat UPI/phone handles, blacklist/typosquat matches & mule accounts."""
+    """Node 3: Links hosting IP clusters, nameservers, SSL certs, redirects, typosquats, repeat payment handles & mule accounts."""
     conn = state["conn"]
     domain = state["domain"]
     indicator_id = state["indicator_id"]
     zone_b = state["zone_b"]
-    dom_intel = zone_b.get("domain_intel") or {}
+    dom_intel = dict(zone_b.get("domain_intel") or {})
+    dom_intel["_domain_name"] = domain
+    warnings = list(state.get("warnings") or [])
 
     typosquat = check_typosquat(domain)
     corr_signals = compute_correlation_signals(conn, indicator_id, dom_intel)
+    try:
+        infra_corr = correlate_infrastructure_and_redirects(
+            conn=conn,
+            domain=domain,
+            dom_intel=dom_intel,
+            redirect_chain=zone_b.get("redirect_chain"),
+            final_url=zone_b.get("final_url"),
+        )
+    except Exception as exc:
+        logger.warning("Infrastructure correlation degraded for %s: %s", domain, exc)
+        warnings.append(f"Infrastructure correlation degraded: {exc}")
+        infra_corr = {}
+
+    is_lookalike = bool(typosquat["is_lookalike"] or (infra_corr.get("domain_similarity") or {}).get("is_lookalike"))
+    matched_brand = typosquat.get("matched_brand") or (infra_corr.get("domain_similarity") or {}).get("matched_brand")
 
     trace = list(state.get("agent_trace") or [])
     trace.append({
@@ -242,17 +284,24 @@ def correlation_agent_node(state: InvestigationState) -> InvestigationState:
         "status": "completed",
         "timestamp": _now_iso(),
         "decision": (
-            f"Blacklist='{state.get('blacklist_status')}', lookalike={typosquat['is_lookalike']}, "
+            f"Blacklist='{state.get('blacklist_status')}', lookalike={is_lookalike} "
+            f"(type={typosquat.get('match_type')}), "
             f"shared_ip_domains={corr_signals['shared_ip_count']}, "
-            f"linked_payment_complaints={corr_signals['linked_complaint_count']}, "
-            f"flagged_mules={len(corr_signals['flagged_mule_links'])}."
+            f"shared_ns_domains={len(infra_corr.get('shared_nameserver_domains') or [])}, "
+            f"shared_ssl_domains={len(infra_corr.get('shared_ssl_domains') or [])}, "
+            f"redirect_domains={len(infra_corr.get('redirect_related_domains') or [])}, "
+            f"linked_payment_complaints={corr_signals['linked_complaint_count']}."
         ),
         "details": {
             "correlation_status": state.get("correlation_status"),
             "blacklist_status": state.get("blacklist_status"),
-            "is_lookalike": typosquat["is_lookalike"],
-            "matched_brand": typosquat.get("matched_brand"),
+            "is_lookalike": is_lookalike,
+            "match_type": typosquat.get("match_type"),
+            "matched_brand": matched_brand,
             "shared_ip_count": corr_signals["shared_ip_count"],
+            "shared_nameserver_domains": infra_corr.get("shared_nameserver_domains") or [],
+            "shared_ssl_domains": infra_corr.get("shared_ssl_domains") or [],
+            "redirect_related_domains": infra_corr.get("redirect_related_domains") or [],
             "linked_complaint_count": corr_signals["linked_complaint_count"],
             "multi_upi_same_complaint": corr_signals["multi_upi_same_complaint"],
             "flagged_mule_links": corr_signals["flagged_mule_links"],
@@ -260,8 +309,10 @@ def correlation_agent_node(state: InvestigationState) -> InvestigationState:
     })
 
     return {
-        "is_lookalike": bool(typosquat["is_lookalike"]),
+        "is_lookalike": is_lookalike,
         "correlation_signals": corr_signals,
+        "correlation_details": infra_corr,
+        "warnings": warnings,
         "agent_trace": trace,
     }
 
@@ -299,7 +350,17 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
             "risk_level": assessment["risk_level"],
             "website_risk_pct": assessment["website_risk_pct"],
             "payment_risk_pct": assessment["payment_risk_pct"],
+            "website_applicable_rules_count": assessment.get("website_applicable_rules_count"),
+            "website_triggered_rules_count": assessment.get("website_triggered_rules_count"),
+            "payment_applicable_rules_count": assessment.get("payment_applicable_rules_count"),
+            "payment_triggered_rules_count": assessment.get("payment_triggered_rules_count"),
+            "payment_gateway": assessment.get("payment_gateway"),
+            "payment_gateway_status": assessment.get("payment_gateway_status"),
             "ai_fraud_type": assessment["ai_fraud_type"],
+            "ai_confidence": assessment.get("ai_confidence"),
+            "ai_uncertainty": assessment.get("ai_uncertainty"),
+            "ai_fallback_used": assessment.get("ai_fallback_used"),
+            "blacklist_only_match": assessment.get("blacklist_only_match"),
             "action_recommended": assessment["action_recommended"],
             "pending_human_approval": True,
             "drafts_ready": [
@@ -317,7 +378,18 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
             (json.dumps(trace), assessment["assessment_id"]),
         )
 
+    initial_snapshot_id = record_initial_monitoring_snapshot(
+        conn=conn,
+        indicator_id=state["indicator_id"],
+        domain=state["domain"],
+        zone_b=state["zone_b"],
+        blacklist_status=state.get("blacklist_status") or "Not Found",
+    )
+
     assessment["agent_trace"] = trace
+    assessment["initial_snapshot_id"] = initial_snapshot_id
+    assessment["warnings"] = list(state.get("warnings") or [])
+    assessment["errors"] = list(state.get("errors") or [])
     assessment["ncrp_complaint_id"] = state.get("ncrp_complaint_id")
     assessment["cache_hit"] = bool((state.get("zone_b") or {}).get("cache_hit", False))
     assessment["cache_ttl_remaining"] = int((state.get("zone_b") or {}).get("cache_ttl_remaining", 0))

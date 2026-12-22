@@ -6,59 +6,19 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
 from backend.app.cache.redis_client import get_cached_zone_b, set_cached_zone_b
+from backend.app.evidence.vault import (
+    CHAIN_OF_CUSTODY_DISCLAIMER,
+    build_evidence_manifest,
+    compute_evidence_record_hash,
+    compute_manifest_sha256,
+    normalize_utc_iso as _normalize_utc_iso,
+    summarize_payment_findings,
+)
+from backend.app.scoring.payment_intel import extract_payment_intelligence
 
 ZONE_B_URL = os.getenv("ZONE_B_URL", "http://127.0.0.1:8001")
 
 DEMO_TARGET_MAP = {}  # Production mode: live targets only
-
-def _normalize_utc_iso(ts: Any) -> str:
-    if isinstance(ts, datetime):
-        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
-    else:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat()
-
-def compute_evidence_record_hash(
-    prev_record_hash: str,
-    indicator_id: Optional[str],
-    original_url: str,
-    final_url: Optional[str],
-    http_status: Optional[int],
-    redirect_chain: Any,
-    capture_failure_reason: Optional[str],
-    page_title: Optional[str],
-    visible_text: Optional[str],
-    detected_elements: Any,
-    domain_intel: Any,
-    screenshot_path: Optional[str],
-    screenshot_sha256: Optional[str],
-    html_path: Optional[str],
-    html_sha256: Optional[str],
-    captured_at: Any,
-) -> str:
-    """Compute canonical SHA-256 payload digest for an evidence_vault record chained to prev_record_hash."""
-    payload = {
-        "prev_record_hash": prev_record_hash,
-        "indicator_id": str(indicator_id) if indicator_id is not None else None,
-        "original_url": original_url or "",
-        "final_url": final_url,
-        "http_status": http_status,
-        "redirect_chain": redirect_chain or [],
-        "capture_failure_reason": capture_failure_reason,
-        "page_title": page_title,
-        "visible_text": visible_text or "",
-        "detected_elements": detected_elements or {},
-        "domain_intel": domain_intel or {},
-        "screenshot_path": screenshot_path,
-        "screenshot_sha256": screenshot_sha256,
-        "html_path": html_path,
-        "html_sha256": html_sha256,
-        "captured_at": _normalize_utc_iso(captured_at),
-    }
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 def _verify_file_sha256(rel_path: str | None, expected_sha256: str | None) -> bool:
     if not rel_path or not expected_sha256:
@@ -71,40 +31,24 @@ def _verify_file_sha256(rel_path: str | None, expected_sha256: str | None) -> bo
             h.update(chunk)
     return h.hexdigest() == expected_sha256
 
-def _derive_payment_signals(domain: str, visible_text: str, elems: Dict[str, Any], decoded_qrs: list[str]) -> Dict[str, Any]:
-    txt = f"{domain} {visible_text} {' '.join(decoded_qrs)}".lower()
-    is_crypto = any(k in txt for k in ["usdt", "trc20", "btc", "wallet address", "crypto"])
-    is_gift = any(k in txt for k in ["gift card", "voucher", "redeem code", "amazon pay card"])
-    has_qr = len(decoded_qrs) > 0 or bool(elems.get("qr_image_found"))
-    has_upi = any(k in txt for k in ["upi://", "@okaxis", "@okhdfc", "@okicici", "@oksbi", "@ybl", "@ibl", "@paytm"]) or has_qr
-    has_bank = any(k in txt for k in ["imps", "neft", "rtgs", "ifsc", "account number"])
-
-    modes = []
-    if is_crypto:
-        modes.append("Cryptocurrency")
-    if is_gift:
-        modes.append("Gift cards/vouchers")
-    if has_upi:
-        modes.extend(["UPI", "UPI QR"] if has_qr else ["UPI"])
-    if has_bank:
-        modes.append("IMPS/NEFT/RTGS")
-
-    gw = "Not Identified"
-    for known in ["razorpay", "cashfree", "payu", "ccavenue", "billdesk", "phonepe", "stripe"]:
-        if known in txt:
-            gw = known.title()
-            break
-    if gw == "Not Identified" and (has_upi or is_crypto or is_gift or has_bank):
-        gw = "Unidentified Custom Checkout"
-
-    return {
-        "modes": list(dict.fromkeys(modes)) if modes else [],
-        "gateway": gw,
-        "personal_upi": has_upi and gw == "Unidentified Custom Checkout",
-        "crypto_only": is_crypto,
-        "gift_card": is_gift,
-        "qr_embedded": has_qr,
-    }
+def _derive_payment_signals(
+    domain: str,
+    visible_text: str,
+    elems: Dict[str, Any],
+    decoded_qrs: list[str],
+    original_url: Optional[str] = None,
+    final_url: Optional[str] = None,
+    redirect_chain: Optional[list[str]] = None,
+) -> Dict[str, Any]:
+    return extract_payment_intelligence(
+        domain=domain,
+        visible_text=visible_text,
+        elems=elems,
+        decoded_qrs=decoded_qrs,
+        original_url=original_url,
+        final_url=final_url,
+        redirect_chain=redirect_chain,
+    )
 
 def fetch_zone_b_raw(
     domain: str,
@@ -179,6 +123,7 @@ def fetch_zone_b_raw(
     zb["mobile_emulation"] = mobile_emulation
     zb["cache_hit"] = False
     zb["cache_ttl_remaining"] = 0
+    zb["transport_error"] = transport_error
 
     # Cache valid Zone B capture/WHOIS responses (skip transient Zone B transport failures)
     if not transport_error and not ssrf_blocked:
@@ -188,8 +133,16 @@ def fetch_zone_b_raw(
         zb["cache_key"] = None
     return zb
 
-def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str, zb: Dict[str, Any]) -> Dict[str, Any]:
-    """Persist a verified Zone B capture into the hash-chained evidence_vault table."""
+def save_zone_b_evidence(
+    conn,
+    indicator_id: str,
+    domain: str,
+    original_url: str,
+    zb: Dict[str, Any],
+    complaint_reference: Optional[str] = None,
+    evidence_source: str = "sandboxed_playwright_zone_b",
+) -> Dict[str, Any]:
+    """Persist a verified Zone B capture into the hash-chained evidence_vault table with deterministic manifest."""
     d = domain.lower()
     now = datetime.now(timezone.utc).isoformat()
     dedup_chain = list(dict.fromkeys(zb.get("redirect_chain") or [original_url]))
@@ -197,11 +150,77 @@ def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str
     elems = dict(zb.get("detected_elements") or {})
     elems["decoded_qr_payloads"] = decoded_qrs
 
-    pay_signals = _derive_payment_signals(d, zb.get("visible_text") or "", elems, decoded_qrs)
+    pay_signals = _derive_payment_signals(
+        d,
+        zb.get("visible_text") or "",
+        elems,
+        decoded_qrs,
+        original_url=original_url,
+        final_url=zb.get("final_url"),
+        redirect_chain=dedup_chain,
+    )
+    elems["qr_classifications"] = pay_signals.get("qr_classifications", [])
     captured_at_raw = zb.get("captured_at") or now
     captured_at_dt = datetime.fromisoformat(_normalize_utc_iso(captured_at_raw))
-    domain_intel = zb.get("domain_intel") or {}
+    domain_intel = dict(zb.get("domain_intel") or {})
     visible_text = zb.get("visible_text") or ""
+
+    # Populate historical_dns from authentic prior local evidence_vault rows if no external authorised PDNS records exist
+    hdns = domain_intel.get("historical_dns") or {}
+    if not hdns.get("records"):
+        with conn.cursor() as cur_h:
+            cur_h.execute(
+                """
+                SELECT e.domain_intel->>'ip' AS ip,
+                       e.domain_intel->'dns_a' AS dns_a,
+                       e.domain_intel->'dns_ns' AS dns_ns,
+                       e.captured_at
+                FROM evidence_vault e
+                JOIN indicators i ON i.id = e.indicator_id
+                WHERE i.indicator_type = 'domain' AND LOWER(i.normalized_value) = LOWER(%s)
+                ORDER BY e.captured_at DESC
+                LIMIT 10
+                """,
+                (d,),
+            )
+            hist_rows = cur_h.fetchall()
+        local_records = []
+        for hr in hist_rows:
+            if hr.get("ip") or hr.get("dns_a") or hr.get("dns_ns"):
+                local_records.append({
+                    "ip": hr.get("ip"),
+                    "dns_a": hr.get("dns_a") or [],
+                    "dns_ns": hr.get("dns_ns") or [],
+                    "observed_at": hr["captured_at"].isoformat() if hr.get("captured_at") else None,
+                })
+        if local_records:
+            domain_intel["historical_dns"] = {
+                "available": True,
+                "source": "local_evidence_history",
+                "records": local_records,
+            }
+
+    payment_findings = summarize_payment_findings(pay_signals, elems)
+    resolved_source = str(zb.get("evidence_source") or evidence_source or "sandboxed_playwright_zone_b")
+    resolved_complaint_ref = complaint_reference or zb.get("complaint_reference")
+    if not resolved_complaint_ref and indicator_id:
+        try:
+            with conn.cursor() as cur_c:
+                cur_c.execute(
+                    """
+                    SELECT c.ncrp_complaint_id
+                    FROM indicators i
+                    JOIN complaints c ON c.id = i.complaint_id
+                    WHERE i.id = %s
+                    LIMIT 1
+                    """,
+                    (indicator_id,),
+                )
+                c_row = cur_c.fetchone()
+                if c_row and isinstance(c_row, dict):
+                    resolved_complaint_ref = c_row.get("ncrp_complaint_id")
+        except Exception:
+            resolved_complaint_ref = None
 
     with conn.cursor() as cur:
         cur.execute("SELECT record_hash FROM evidence_vault ORDER BY captured_at DESC, id DESC LIMIT 1")
@@ -225,16 +244,39 @@ def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str
             html_sha256=zb.get("html_sha256"),
             captured_at=captured_at_dt,
         )
+        manifest = build_evidence_manifest(
+            original_url=original_url,
+            final_url=zb.get("final_url"),
+            http_status=zb.get("http_status"),
+            redirect_history=dedup_chain,
+            captured_at=captured_at_dt,
+            page_title=zb.get("page_title"),
+            visible_text=visible_text,
+            screenshot_path=zb.get("screenshot_path"),
+            screenshot_sha256=zb.get("screenshot_sha256"),
+            html_path=zb.get("html_path"),
+            html_sha256=zb.get("html_sha256"),
+            payment_findings=payment_findings,
+            evidence_source=resolved_source,
+            complaint_reference=resolved_complaint_ref,
+            capture_failure_reason=zb.get("capture_failure_reason"),
+            prev_record_hash=prev_hash,
+            record_hash=record_hash,
+            site_online=zb.get("site_online"),
+        )
+        manifest_sha256 = compute_manifest_sha256(manifest)
 
         cur.execute(
             """
             INSERT INTO evidence_vault (
                 indicator_id, original_url, final_url, http_status, redirect_chain,
                 capture_failure_reason, page_title, visible_text, detected_elements,
-                domain_intel, screenshot_path, screenshot_sha256, html_path, html_sha256,
+                domain_intel, evidence_source, complaint_reference, payment_findings,
+                manifest, manifest_sha256,
+                screenshot_path, screenshot_sha256, html_path, html_sha256,
                 prev_record_hash, record_hash, captured_at
             )
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             RETURNING id
             """,
             (
@@ -248,6 +290,11 @@ def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str
                 visible_text,
                 json.dumps(elems),
                 json.dumps(domain_intel),
+                resolved_source,
+                resolved_complaint_ref,
+                json.dumps(payment_findings, default=str),
+                json.dumps(manifest, sort_keys=True, default=str),
+                manifest_sha256,
                 zb.get("screenshot_path"),
                 zb.get("screenshot_sha256"),
                 zb.get("html_path"),
@@ -273,9 +320,18 @@ def save_zone_b_evidence(conn, indicator_id: str, domain: str, original_url: str
         "decoded_qr_payloads": decoded_qrs,
         "domain_intel": domain_intel,
         "payment_signals": pay_signals,
+        "payment_findings": payment_findings,
+        "evidence_source": resolved_source,
+        "complaint_reference": resolved_complaint_ref,
+        "manifest": manifest,
+        "manifest_sha256": manifest_sha256,
+        "custody_disclaimer": CHAIN_OF_CUSTODY_DISCLAIMER,
         "screenshot_path": zb.get("screenshot_path"),
         "screenshot_sha256": zb.get("screenshot_sha256"),
+        "html_path": zb.get("html_path"),
+        "html_sha256": zb.get("html_sha256"),
         "record_hash": record_hash,
+        "captured_at": _normalize_utc_iso(captured_at_dt),
         "mobile_emulation": bool(zb.get("mobile_emulation")),
         "cache_hit": bool(zb.get("cache_hit")),
         "cache_key": zb.get("cache_key"),

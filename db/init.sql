@@ -33,6 +33,8 @@ CREATE TABLE blacklist_entries (
     source_reliability NUMERIC(3,2) DEFAULT 0.80,
     reason_category VARCHAR(128),
     related_case_ids TEXT[],
+    record_reference TEXT,
+    retrieved_at TIMESTAMPTZ DEFAULT NOW(),
     listed_at TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX idx_blacklist_val ON blacklist_entries(indicator_value);
@@ -65,6 +67,11 @@ CREATE TABLE evidence_vault (
     visible_text TEXT,
     detected_elements JSONB DEFAULT '{}'::jsonb,
     domain_intel JSONB DEFAULT '{}'::jsonb,
+    evidence_source VARCHAR(128) DEFAULT 'sandboxed_playwright_zone_b',
+    complaint_reference VARCHAR(64),
+    payment_findings JSONB DEFAULT '{}'::jsonb,
+    manifest JSONB DEFAULT '{}'::jsonb,
+    manifest_sha256 CHAR(64),
     screenshot_path TEXT,
     screenshot_sha256 CHAR(64),
     html_path TEXT,
@@ -103,6 +110,8 @@ CREATE TABLE risk_assessments (
     action_recommended VARCHAR(32) DEFAULT 'Verify',
     verified_by VARCHAR(128),
     verified_at TIMESTAMPTZ,
+    evidence_attachments JSONB DEFAULT '[]'::jsonb,
+    verification_history JSONB DEFAULT '[]'::jsonb,
     nodal_approval_status VARCHAR(32) DEFAULT 'Pending',
     nodal_approved_by VARCHAR(128),
     nodal_approved_at TIMESTAMPTZ,
@@ -133,12 +142,26 @@ CREATE TABLE audit_log (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 9. Periodic Domain Monitoring Snapshots & Drift Alerts (Req p)
+-- 9. Periodic Domain Monitoring Config, Snapshots & Alerts (Req p)
+CREATE TABLE domain_monitor_config (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    config_key VARCHAR(255) UNIQUE NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    interval_seconds INTEGER NOT NULL DEFAULT 1800,
+    max_domains_per_cycle INTEGER NOT NULL DEFAULT 25,
+    rate_limit_delay_ms INTEGER NOT NULL DEFAULT 500,
+    request_timeout_seconds INTEGER NOT NULL DEFAULT 45,
+    updated_by VARCHAR(128) DEFAULT 'SYSTEM_INIT',
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE domain_monitor_snapshots (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     indicator_id UUID REFERENCES indicators(id) ON DELETE SET NULL,
     domain VARCHAR(255) NOT NULL,
     baseline_evidence_id UUID REFERENCES evidence_vault(id) ON DELETE SET NULL,
+    previous_snapshot_id UUID REFERENCES domain_monitor_snapshots(id) ON DELETE SET NULL,
+    snapshot_type VARCHAR(32) NOT NULL DEFAULT 'periodic',
     checked_url TEXT NOT NULL,
     baseline_site_online BOOLEAN,
     live_site_online BOOLEAN,
@@ -152,8 +175,31 @@ CREATE TABLE domain_monitor_snapshots (
     drift_detected BOOLEAN DEFAULT FALSE,
     alert_type VARCHAR(32) NOT NULL DEFAULT 'STABLE',
     drift_summary JSONB DEFAULT '{}'::jsonb,
+    old_values JSONB DEFAULT '{}'::jsonb,
+    new_values JSONB DEFAULT '{}'::jsonb,
+    changes_detail JSONB DEFAULT '[]'::jsonb,
+    alerts_generated INTEGER DEFAULT 0,
     trigger_source VARCHAR(32) NOT NULL DEFAULT 'manual',
     checked_at TIMESTAMPTZ DEFAULT NOW()
 );
 CREATE INDEX idx_monitor_domain_time ON domain_monitor_snapshots(domain, checked_at DESC);
 CREATE INDEX idx_monitor_drift ON domain_monitor_snapshots(drift_detected, checked_at DESC);
+
+CREATE TABLE domain_monitor_alerts (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    snapshot_id UUID REFERENCES domain_monitor_snapshots(id) ON DELETE CASCADE,
+    indicator_id UUID REFERENCES indicators(id) ON DELETE SET NULL,
+    domain VARCHAR(255) NOT NULL,
+    alert_type VARCHAR(64) NOT NULL,
+    severity VARCHAR(16) NOT NULL DEFAULT 'Medium',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    old_value JSONB,
+    new_value JSONB,
+    acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+    acknowledged_by VARCHAR(128),
+    acknowledged_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_monitor_alerts_domain ON domain_monitor_alerts(domain, created_at DESC);
+CREATE INDEX idx_monitor_alerts_ack ON domain_monitor_alerts(acknowledged, created_at DESC);

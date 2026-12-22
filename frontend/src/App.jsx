@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { CaseDetailPanel } from "./components/CaseDetailPanel";
+import { ComplaintsAndIndicatorsTab } from "./components/ComplaintsAndIndicatorsTab";
+import { MonitoringTab, ReportsAndExportsTab } from "./components/MonitoringAndReportsTab";
+import { KpiDashboard, WorkflowStepper } from "./components/WorkflowOverview";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env?.VITE_API_URL || "http://127.0.0.1:8000";
 
 const FRAUD_CATEGORIES = [
   "Phishing website",
@@ -27,15 +31,17 @@ const FRAUD_CATEGORIES = [
 ];
 
 const ROLE_LABELS = {
+  admin: "Admin",
   analyst: "Analyst",
   investigating_officer: "Investigating Officer",
   nodal_officer: "Nodal Officer (DIG)",
 };
 
 const STATION_PRESETS = [
-  { username: "analyst_ccw", label: "Cyber Analyst (Ingest & Scan)", defaultPass: "kaaval-analyst-2026" },
-  { username: "io_chennai_01", label: "Investigating Officer (Verify & BNSS/BSA)", defaultPass: "kaaval-io-2026" },
-  { username: "dig_nodal_tn", label: "Nodal Officer DIG (Sec 79 Approval & Delete)", defaultPass: "kaaval-nodal-2026" },
+  { username: "analyst_ccw", label: "Cyber Analyst (Ingest, Scan & Verify)" },
+  { username: "io_chennai_01", label: "Investigating Officer (Verify & Legal Drafts)" },
+  { username: "dig_nodal_tn", label: "Nodal Officer DIG (Approve Takedowns & Delete)" },
+  { username: "admin_ccw", label: "Admin (Policy, Monitoring & Complaints)" },
 ];
 
 function RiskBar({ label, pct, color }) {
@@ -43,35 +49,67 @@ function RiskBar({ label, pct, color }) {
     <div className="bar-wrap">
       <div className="row">
         <span>{label}</span>
-        <strong>{pct}%</strong>
+        <strong>{pct ?? 0}%</strong>
       </div>
       <div className="bar-track">
-        <div className="bar-fill" style={{ width: `${Math.min(100, pct)}%`, background: color }} />
+        <div className="bar-fill" style={{ width: `${Math.min(100, Number(pct || 0))}%`, background: color }} />
       </div>
     </div>
   );
+}
+
+function badgeStatusClass(status) {
+  const s = String(status || "Pending");
+  if (s.startsWith("Requires")) return "Requires";
+  if (s.startsWith("Benign")) return "Benign";
+  return s;
 }
 
 export default function App() {
   const [tab, setTab] = useState("review");
   const [stats, setStats] = useState(null);
   const [assessments, setAssessments] = useState([]);
+  const [complaints, setComplaints] = useState([]);
+  const [indicators, setIndicators] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
+
+  const [loadingCore, setLoadingCore] = useState(false);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingComplaints, setLoadingComplaints] = useState(false);
+
+  // Queue search, filters & sort
+  const [queueSearch, setQueueSearch] = useState("");
+  const [riskFilter, setRiskFilter] = useState("ALL");
+  const [verifyFilter, setVerifyFilter] = useState("ALL");
+  const [onlineFilter, setOnlineFilter] = useState("ALL");
+  const [sortBy, setSortBy] = useState("web_risk_desc");
+
+  // Graph & Cluster state
   const [graph, setGraph] = useState(null);
   const [fraudRing, setFraudRing] = useState(null);
   const [graphView, setGraphView] = useState("fraud_ring");
   const [syndicatesOnly, setSyndicatesOnly] = useState(false);
   const [selectedCluster, setSelectedCluster] = useState(null);
+
+  // Monitoring & Reports state
   const [monitorStatus, setMonitorStatus] = useState(null);
   const [monitorHistory, setMonitorHistory] = useState([]);
+  const [monitorAlerts, setMonitorAlerts] = useState([]);
+  const [monitorCfgEnabled, setMonitorCfgEnabled] = useState(true);
+  const [monitorCfgInterval, setMonitorCfgInterval] = useState(1800);
   const [driftOnly, setDriftOnly] = useState(false);
+  const [vaultReport, setVaultReport] = useState(null);
+  const [consolidatedPreview, setConsolidatedPreview] = useState(null);
+
+  // Policy & Status banner
   const [rulesYaml, setRulesYaml] = useState("");
-  const [banner, setBanner] = useState("");
+  const [banner, setBanner] = useState(null); // { type: "info"|"success"|"error"|"warning", text: string }
   const [busy, setBusy] = useState(false);
 
   // Auth / RBAC session state
   const [authToken, setAuthToken] = useState(() => localStorage.getItem("kaaval_auth_token") || "");
+  const [csrfToken, setCsrfToken] = useState(() => localStorage.getItem("kaaval_csrf_token") || "");
   const [authUser, setAuthUser] = useState(() => {
     try {
       const raw = localStorage.getItem("kaaval_auth_user");
@@ -80,11 +118,12 @@ export default function App() {
       return null;
     }
   });
-  const [loginUsername, setLoginUsername] = useState("io_chennai_01");
-  const [loginPassword, setLoginPassword] = useState("kaaval-io-2026");
+  const [loginUsername, setLoginUsername] = useState("analyst_ccw");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [screenshotBlobUrl, setScreenshotBlobUrl] = useState("");
 
   // Officer review form state
-  const [officerId, setOfficerId] = useState(() => authUser?.officer_id || "SI_CyberCrime_Chennai_01");
+  const [officerId, setOfficerId] = useState(() => authUser?.officer_id || "Analyst_CCW_TN01");
   const [verifyStatus, setVerifyStatus] = useState("Confirmed");
   const [finalCat, setFinalCat] = useState("");
   const [actionRec, setActionRec] = useState("Notice");
@@ -103,12 +142,53 @@ export default function App() {
   const [useLlm, setUseLlm] = useState(true);
 
   const userRole = authUser?.role || null;
-  const canIngestScan = ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
-  const canVerifyDrafts = ["investigating_officer", "nodal_officer"].includes(userRole);
-  const isNodalOfficer = userRole === "nodal_officer";
+  const userPerms = authUser?.permissions || [];
+  const canIngestScan = userPerms.includes("complaints:write") || ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
+  const canVerifyDrafts = userPerms.includes("assessments:modify") || ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
+  const canAttachEvidence = userPerms.includes("evidence:attach") || canVerifyDrafts;
+  const canGenerateNotices = userPerms.includes("notices:generate") || ["investigating_officer", "nodal_officer"].includes(userRole);
+  const isNodalOfficer = userPerms.includes("approvals:manage") || userRole === "nodal_officer";
+  const canConfigureMonitoring = userPerms.includes("monitoring:configure") || ["analyst", "admin", "nodal_officer"].includes(userRole);
+  const canConfigurePolicy = userPerms.includes("policy:configure") || ["admin", "nodal_officer"].includes(userRole);
+  const canDeleteComplaint = userPerms.includes("complaints:delete") || ["admin", "nodal_officer"].includes(userRole);
+  const canVerifyVault = userPerms.includes("evidence:verify") || Boolean(userRole);
+
+  function notify(text, type = "info") {
+    setBanner(text ? { type, text } : null);
+  }
 
   function authHeaders(extra = {}) {
-    return authToken ? { ...extra, Authorization: `Bearer ${authToken}` } : { ...extra };
+    const hdrs = { ...extra };
+    if (authToken) hdrs.Authorization = `Bearer ${authToken}`;
+    if (csrfToken) hdrs["X-CSRF-Token"] = csrfToken;
+    return hdrs;
+  }
+
+  async function downloadAuthenticatedFile(urlPath, fallbackFilename) {
+    if (!authToken) {
+      notify("Sign in required before exporting or downloading case documents.", "warning");
+      return;
+    }
+    try {
+      const res = await fetch(`${API}${urlPath}`, { headers: authHeaders() });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        notify(`Download blocked (${res.status}): ${err.detail || res.statusText}`, "error");
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = fallbackFilename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+      notify(`Downloaded ${fallbackFilename}.`, "success");
+    } catch (err) {
+      notify(`Download failed: ${err.message}`, "error");
+    }
   }
 
   async function handleLogin(e) {
@@ -122,17 +202,20 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Auth Error: ${data.detail || "Invalid credentials"}`);
+        notify(`Sign-in failed (${res.status}): ${data.detail || "Invalid credentials"}`, "error");
         return;
       }
       localStorage.setItem("kaaval_auth_token", data.access_token);
+      if (data.csrf_token) localStorage.setItem("kaaval_csrf_token", data.csrf_token);
       localStorage.setItem("kaaval_auth_user", JSON.stringify(data.user));
       setAuthToken(data.access_token);
+      setCsrfToken(data.csrf_token || "");
       setAuthUser(data.user);
       setOfficerId(data.user.officer_id);
-      setBanner(`Signed in as ${data.user.display_name} (${ROLE_LABELS[data.user.role] || data.user.role}).`);
+      setLoginPassword("");
+      notify(`Signed in as ${data.user.display_name} (${ROLE_LABELS[data.user.role] || data.user.role}).`, "success");
     } catch (err) {
-      setBanner(`Login failed: ${err.message}`);
+      notify(`Login error: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -147,51 +230,85 @@ export default function App() {
       }
     }
     localStorage.removeItem("kaaval_auth_token");
+    localStorage.removeItem("kaaval_csrf_token");
     localStorage.removeItem("kaaval_auth_user");
     setAuthToken("");
+    setCsrfToken("");
     setAuthUser(null);
-    setBanner("Signed out of station session.");
+    setStats(null);
+    setAssessments([]);
+    setComplaints([]);
+    setIndicators([]);
+    setDetail(null);
+    notify("Signed out of station session.", "info");
   }
 
   async function loadCore() {
+    if (!authToken) return;
+    setLoadingCore(true);
     try {
       const [sRes, aRes, mRes] = await Promise.all([
-        fetch(`${API}/api/dashboard/stats`),
-        fetch(`${API}/api/assessments`),
-        fetch(`${API}/api/monitor/status`),
+        fetch(`${API}/api/dashboard/stats`, { headers: authHeaders() }),
+        fetch(`${API}/api/assessments`, { headers: authHeaders() }),
+        fetch(`${API}/api/monitor/status`, { headers: authHeaders() }),
       ]);
-      const sData = await sRes.json();
-      const aData = await aRes.json();
+      if (sRes.status === 401 || aRes.status === 401) {
+        notify("Session expired or invalid. Please sign in again.", "warning");
+        return;
+      }
+      const sData = sRes.ok ? await sRes.json() : null;
+      const aData = aRes.ok ? await aRes.json() : [];
       const mData = mRes.ok ? await mRes.json() : null;
-      setStats(sData);
-      setAssessments(aData);
+      if (sData) setStats(sData);
+      const list = Array.isArray(aData) ? aData : [];
+      setAssessments(list);
       if (mData) setMonitorStatus(mData);
-      if (aData.length === 0) {
+      if (list.length === 0) {
         setSelectedId(null);
         setDetail(null);
-      } else if (!selectedId || !aData.some((x) => x.id === selectedId)) {
-        setSelectedId(aData[0].id);
+      } else if (!selectedId || !list.some((x) => x.id === selectedId)) {
+        setSelectedId(list[0].id);
       } else {
         loadDetail(selectedId);
       }
+    } catch {
+      notify(`Cannot reach Zone A FastAPI on ${API} — verify Uvicorn is running.`, "error");
+    } finally {
+      setLoadingCore(false);
+    }
+  }
+
+  async function loadComplaintsAndIndicators() {
+    if (!authToken) return;
+    setLoadingComplaints(true);
+    try {
+      const [cRes, iRes] = await Promise.all([
+        fetch(`${API}/api/complaints?limit=200`, { headers: authHeaders() }),
+        fetch(`${API}/api/indicators?limit=300`, { headers: authHeaders() }),
+      ]);
+      if (cRes.ok) setComplaints(await cRes.json());
+      if (iRes.ok) setIndicators(await iRes.json());
     } catch (e) {
-      setBanner("Cannot reach Zone A FastAPI on http://127.0.0.1:8000 — start Uvicorn first.");
+      notify(`Failed to load complaints/indicators: ${e.message}`, "error");
+    } finally {
+      setLoadingComplaints(false);
     }
   }
 
   async function loadDetail(id) {
-    if (!id) return;
+    if (!id || !authToken) return;
+    setLoadingDetail(true);
     setLegalDocs(null);
     try {
-      const res = await fetch(`${API}/api/assessments/${id}`);
+      const res = await fetch(`${API}/api/assessments/${id}`, { headers: authHeaders() });
       if (!res.ok) {
         const errText = await res.text();
-        setBanner(`Inspector API Error (${res.status}): ${errText}`);
+        notify(`Inspector API Error (${res.status}): ${errText}`, "error");
         return;
       }
       const d = await res.json();
       setDetail(d);
-      setFinalCat(d.officer_final_category || d.ai_fraud_type || "");
+      setFinalCat(d.officer_final_category || d.ai_fraud_type || FRAUD_CATEGORIES[0]);
       setVerifyStatus(
         d.officer_verification_status && d.officer_verification_status !== "Pending"
           ? d.officer_verification_status
@@ -201,60 +318,126 @@ export default function App() {
       setRemarks(d.officer_remarks || "");
       setNodalRemarks(d.nodal_remarks || "");
       const initFlags = {};
-      (d.website_red_flags || []).forEach((f) => {
-        initFlags[f.rule_id] = f.officer_confirmed !== false;
+      [...(d.website_red_flags || []), ...(d.payment_red_flags || [])].forEach((f) => {
+        const fid = f.rule_id || f.flag_id || f.id;
+        if (fid) initFlags[fid] = f.officer_confirmed !== false;
       });
       setConfirmedFlags(initFlags);
     } catch (e) {
-      setBanner(`Failed to load assessment detail: ${e.message}`);
+      notify(`Failed to load assessment detail: ${e.message}`, "error");
+    } finally {
+      setLoadingDetail(false);
     }
   }
 
   async function loadGraph(onlySyndicates = syndicatesOnly) {
-    const [txRes, ringRes] = await Promise.all([
-      fetch(`${API}/api/graph/transactions`),
-      fetch(`${API}/api/graph/fraud-ring?syndicates_only=${onlySyndicates}`),
-    ]);
-    setGraph(await txRes.json());
-    setFraudRing(await ringRes.json());
+    if (!authToken) return;
+    try {
+      const [txRes, ringRes] = await Promise.all([
+        fetch(`${API}/api/graph/transactions`, { headers: authHeaders() }),
+        fetch(`${API}/api/graph/fraud-ring?syndicates_only=${onlySyndicates}`, { headers: authHeaders() }),
+      ]);
+      if (txRes.ok) setGraph(await txRes.json());
+      if (ringRes.ok) setFraudRing(await ringRes.json());
+    } catch (e) {
+      notify(`Graph load error: ${e.message}`, "error");
+    }
   }
 
   async function loadMonitor(onlyDrift = driftOnly) {
+    if (!authToken) return;
     try {
-      const [stRes, hiRes] = await Promise.all([
-        fetch(`${API}/api/monitor/status`),
-        fetch(`${API}/api/monitor/history?drift_only=${onlyDrift}&limit=50`),
+      const [stRes, hiRes, alRes] = await Promise.all([
+        fetch(`${API}/api/monitor/status`, { headers: authHeaders() }),
+        fetch(`${API}/api/monitor/history?drift_only=${onlyDrift}&limit=50`, { headers: authHeaders() }),
+        fetch(`${API}/api/monitor/alerts?limit=50`, { headers: authHeaders() }),
       ]);
-      if (stRes.ok) setMonitorStatus(await stRes.json());
+      if (stRes.ok) {
+        const stData = await stRes.json();
+        setMonitorStatus(stData);
+        setMonitorCfgEnabled(Boolean(stData.monitor_enabled));
+        setMonitorCfgInterval(Number(stData.interval_seconds || 1800));
+      }
       if (hiRes.ok) setMonitorHistory(await hiRes.json());
+      if (alRes.ok) setMonitorAlerts(await alRes.json());
     } catch (e) {
-      setBanner(`Monitoring load failed: ${e.message}`);
+      notify(`Monitoring load failed: ${e.message}`, "error");
     }
   }
 
   async function loadRules() {
-    const res = await fetch(`${API}/api/rules`);
-    const data = await res.json();
-    setRulesYaml(data.raw_yaml || "");
+    if (!authToken) return;
+    const res = await fetch(`${API}/api/rules`, { headers: authHeaders() });
+    if (res.ok) {
+      const data = await res.json();
+      setRulesYaml(data.raw_yaml || "");
+    }
   }
 
   useEffect(() => {
-    loadCore();
-  }, []);
+    if (authToken) loadCore();
+  }, [authToken]);
 
   useEffect(() => {
-    if (selectedId) loadDetail(selectedId);
-  }, [selectedId]);
+    if (selectedId && authToken) loadDetail(selectedId);
+  }, [selectedId, authToken]);
 
   useEffect(() => {
+    let cancelled = false;
+    let objectUrl = "";
+    if (!detail?.screenshot_url || !authToken) {
+      setScreenshotBlobUrl("");
+      return undefined;
+    }
+    fetch(`${API}${detail.screenshot_url}`, { headers: authHeaders() })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (cancelled || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setScreenshotBlobUrl(objectUrl);
+      })
+      .catch(() => setScreenshotBlobUrl(""));
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [detail?.screenshot_url, authToken]);
+
+  useEffect(() => {
+    if (!authToken) return;
+    if (tab === "complaints") loadComplaintsAndIndicators();
     if (tab === "graph") loadGraph(syndicatesOnly);
     if (tab === "rules") loadRules();
     if (tab === "monitor") loadMonitor(driftOnly);
-  }, [tab]);
+    if (tab === "reports" && !vaultReport) handleVerifyVaultChain(true);
+  }, [tab, authToken]);
+
+  const filteredQueue = useMemo(() => {
+    const q = queueSearch.trim().toLowerCase();
+    const filtered = (assessments || []).filter((a) => {
+      if (riskFilter !== "ALL" && a.risk_level !== riskFilter) return false;
+      if (verifyFilter !== "ALL" && (a.officer_verification_status || "Pending") !== verifyFilter) return false;
+      if (onlineFilter === "ONLINE" && !a.site_online) return false;
+      if (onlineFilter === "OFFLINE" && a.site_online) return false;
+      if (!q) return true;
+      return (
+        String(a.domain || "").toLowerCase().includes(q) ||
+        String(a.ncrp_complaint_id || "").toLowerCase().includes(q) ||
+        String(a.ai_fraud_type || "").toLowerCase().includes(q) ||
+        String(a.officer_final_category || "").toLowerCase().includes(q)
+      );
+    });
+    return [...filtered].sort((a, b) => {
+      if (sortBy === "pay_risk_desc") return (b.payment_risk_pct || 0) - (a.payment_risk_pct || 0);
+      if (sortBy === "domain_asc") return String(a.domain || "").localeCompare(String(b.domain || ""));
+      if (sortBy === "captured_desc") return new Date(b.captured_at || 0) - new Date(a.captured_at || 0);
+      return (b.website_risk_pct || 0) - (a.website_risk_pct || 0);
+    });
+  }, [assessments, queueSearch, riskFilter, verifyFilter, onlineFilter, sortBy]);
 
   async function handleRunPipeline() {
     setBusy(true);
-    setBanner("Running LangGraph 4-agent workflow (Triage -> SandboxInvestigator -> Correlation -> LegalDrafting)...");
+    notify("Running 4-agent LangGraph investigation pipeline (Triage -> Sandbox Capture -> Correlation -> Drafting)...", "info");
     try {
       const res = await fetch(`${API}/api/pipeline/run`, {
         method: "POST",
@@ -262,10 +445,10 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Access Denied (${res.status}): ${data.detail}`);
+        notify(`Pipeline blocked (${res.status}): ${data.detail}`, "error");
         return;
       }
-      setBanner(`LangGraph pipeline complete: ${data.domains_evaluated} domains evaluated across 4 agents (Redis cache hits: ${data.cache_hits || 0}).`);
+      notify(`Pipeline complete: ${data.domains_evaluated} domains evaluated (Redis cache hits: ${data.cache_hits || 0}).`, "success");
       await loadCore();
       if (selectedId) await loadDetail(selectedId);
     } finally {
@@ -275,7 +458,7 @@ export default function App() {
 
   async function handleRunMonitor() {
     setBusy(true);
-    setBanner("Running live Zone B drift check on active/flagged domains...");
+    notify("Running live Zone B drift check on active/flagged domains...", "info");
     try {
       const res = await fetch(`${API}/api/monitor/run`, {
         method: "POST",
@@ -283,14 +466,59 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Monitor Blocked (${res.status}): ${data.detail}`);
+        notify(`Monitor blocked (${res.status}): ${data.detail}`, "error");
         return;
       }
-      setBanner(
+      notify(
         data.status === "skipped"
           ? data.reason
-          : `Monitoring complete: ${data.monitored_domains} domain(s) checked, ${data.drift_alerts} drift alert(s) detected.`
+          : `Monitoring complete: ${data.monitored_domains} domain(s) checked, ${data.drift_alerts} drift alert(s) detected.`,
+        "success"
       );
+      await loadCore();
+      await loadMonitor(driftOnly);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveMonitorConfig() {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/monitor/config`, {
+        method: "PUT",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          enabled: monitorCfgEnabled,
+          interval_seconds: Number(monitorCfgInterval),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(`Monitor Config Error (${res.status}): ${data.detail}`, "error");
+        return;
+      }
+      notify(`Monitoring config saved: enabled=${data.config.enabled}, interval=${data.config.interval_seconds}s.`, "success");
+      await loadMonitor(driftOnly);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAcknowledgeAlert(alertId) {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/monitor/alerts/${alertId}/acknowledge`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(`Acknowledge failed (${res.status}): ${data.detail}`, "error");
+        return;
+      }
+      notify("Monitoring alert acknowledged and logged.", "success");
+      await loadCore();
       await loadMonitor(driftOnly);
     } finally {
       setBusy(false);
@@ -318,12 +546,76 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Access Denied (${res.status}): ${data.detail}`);
+        notify(`Verification blocked (${res.status}): ${data.detail}`, "error");
         return;
       }
-      setBanner(`Officer decision logged (${data.status}) -> ${data.final_category}`);
+      notify(`Verification recorded (${data.verification_status}) -> ${data.final_category}`, "success");
       await loadCore();
       await loadDetail(detail.id);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAttachEvidence(assessmentId, fileObj, desc) {
+    setBusy(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", fileObj);
+      fd.append("description", desc || "");
+      fd.append("evidence_source", "analyst_attachment");
+      const res = await fetch(`${API}/api/assessments/${assessmentId}/evidence`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: fd,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(`Attachment failed (${res.status}): ${data.detail}`, "error");
+        return false;
+      }
+      notify(`Evidence attached: ${data.attachment?.original_filename} (SHA-256 verified).`, "success");
+      await loadDetail(assessmentId);
+      return true;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleVerifyVaultChain(silent = false) {
+    if (!authToken) return null;
+    try {
+      const res = await fetch(`${API}/api/vault/verify-chain`, { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) {
+        if (!silent) notify(`Vault verification failed (${res.status}): ${data.detail}`, "error");
+        return null;
+      }
+      setVaultReport(data);
+      if (!silent) {
+        notify(
+          `Vault integrity: ${data.chain_integrity} (${data.total_vault_records} records checked, ${data.manifest_verified_records} manifests verified).`,
+          data.chain_integrity === "INTACT" ? "success" : "error"
+        );
+      }
+      return data;
+    } catch (err) {
+      if (!silent) notify(`Vault check error: ${err.message}`, "error");
+      return null;
+    }
+  }
+
+  async function handleLoadConsolidatedPreview() {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/export/consolidated`, { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(`Export preview failed (${res.status}): ${data.detail}`, "error");
+        return;
+      }
+      setConsolidatedPreview(data);
+      notify(`Consolidated 24-column dataset refreshed (${data.rows_exported} domain(s)).`, "success");
     } finally {
       setBusy(false);
     }
@@ -339,14 +631,10 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Gate Blocked (${res.status}): ${data.detail}`);
+        notify(`Legal Draft Gate Blocked (${res.status}): ${data.detail}`, "error");
       } else {
         setLegalDocs(data.generated_documents);
-        setBanner(
-          data.generated_documents?.section_79_3b_notice
-            ? `Full Statutory Legal Pack generated for ${detail.domain}.`
-            : `BNSS & Sec 63 BSA drafts generated for ${detail.domain} (${data.section_79_3b_status}).`
-        );
+        notify(`Draft Statutory Legal Pack (DOCX & PDF) generated for ${detail.domain} — for authorised legal review.`, "success");
       }
     } finally {
       setBusy(false);
@@ -364,13 +652,17 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Nodal Approval Blocked (${res.status}): ${data.detail}`);
+        notify(`Nodal Approval Blocked (${res.status}): ${data.detail}`, "error");
         return;
       }
-      if (data.section_79_3b_notice) {
-        setLegalDocs((prev) => ({ ...(prev || {}), section_79_3b_notice: data.section_79_3b_notice }));
+      if (data.section_79_3b_notice || data.section_79_3b_notice_pdf) {
+        setLegalDocs((prev) => ({
+          ...(prev || {}),
+          section_79_3b_notice: data.section_79_3b_notice,
+          section_79_3b_notice_pdf: data.section_79_3b_notice_pdf,
+        }));
       }
-      setBanner(`Nodal Officer (${data.nodal_approved_by}) ${data.status} Sec 79(3)(b) takedown for ${detail.domain}.`);
+      notify(`Nodal Officer (${data.nodal_approved_by}) marked takedown as ${data.status} for ${detail.domain}.`, "success");
       await loadCore();
       await loadDetail(detail.id);
     } finally {
@@ -387,8 +679,8 @@ export default function App() {
         body: JSON.stringify({ raw_yaml: rulesYaml, officer_id: officerId }),
       });
       const data = await res.json();
-      if (!res.ok) setBanner(`YAML Error (${res.status}): ${data.detail}`);
-      else setBanner("config/rules.yaml saved & audit-logged! Click 'Run Zone B Pipeline' to re-score.");
+      if (!res.ok) notify(`YAML Validation Error (${res.status}): ${data.detail}`, "error");
+      else notify("config/rules.yaml saved and audit-logged. Run Zone B Pipeline to re-score domains.", "success");
     } finally {
       setBusy(false);
     }
@@ -398,12 +690,12 @@ export default function App() {
     if (e) e.stopPropagation();
     if (!ncrpId) return;
     const confirmed = window.confirm(
-      `Permanently delete complaint ${ncrpId} along with its indicators, assessments, and captured evidence files?\n\n(An immutable DELETE_COMPLAINT record will remain in audit_log.)`
+      `Permanently delete complaint ${ncrpId} along with its indicators, assessments, and captured evidence files?\n\n(An immutable DELETE_COMPLAINT record remains in audit_log.)`
     );
     if (!confirmed) return;
 
     setBusy(true);
-    setBanner(`Deleting complaint ${ncrpId}...`);
+    notify(`Deleting complaint ${ncrpId}...`, "info");
     try {
       const safeId = String(ncrpId).split("/").map(encodeURIComponent).join("/");
       const res = await fetch(`${API}/api/complaints/${safeId}`, {
@@ -412,15 +704,16 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Delete failed (${res.status}): ${data.detail || res.statusText}`);
+        notify(`Delete failed (${res.status}): ${data.detail || res.statusText}`, "error");
       } else {
-        setBanner(data.message || `Deleted complaint ${ncrpId}.`);
+        notify(data.message || `Deleted complaint ${ncrpId}.`, "success");
         setSelectedId(null);
         setDetail(null);
         await loadCore();
+        if (tab === "complaints") await loadComplaintsAndIndicators();
       }
     } catch (err) {
-      setBanner(`Delete error: ${err.message}`);
+      notify(`Delete error: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -429,7 +722,7 @@ export default function App() {
   async function handleUpload(endpoint, fileObj, label) {
     if (!fileObj) return;
     setBusy(true);
-    setBanner(`Uploading ${label} (${fileObj.name})...`);
+    notify(`Uploading ${label} (${fileObj.name})...`, "info");
     try {
       const fd = new FormData();
       fd.append("file", fileObj);
@@ -440,13 +733,27 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        setBanner(`Error (${label}, ${res.status}): ${data.detail || JSON.stringify(data).slice(0, 180)}`);
+        notify(`Upload failed (${label}, ${res.status}): ${data.detail || JSON.stringify(data).slice(0, 180)}`, "error");
       } else {
-        setBanner(data.message || `${label} ingested: ${JSON.stringify(data).slice(0, 180)}...`);
+        notify(data.message || `${label} ingested successfully.`, "success");
         await loadCore();
       }
     } finally {
       setBusy(false);
+    }
+  }
+
+  function handleInspectAssessment(assessmentId) {
+    setSelectedId(assessmentId);
+    setTab("review");
+  }
+
+  function handleInspectDomain(domain) {
+    const match = (assessments || []).find((a) => String(a.domain).toLowerCase() === String(domain).toLowerCase());
+    if (match) {
+      handleInspectAssessment(match.id);
+    } else {
+      notify(`No domain assessment found yet for ${domain}.`, "warning");
     }
   }
 
@@ -455,6 +762,8 @@ export default function App() {
     domain: "#f97316",
     hosting_ip: "#a855f7",
     registrar_asn: "#14b8a6",
+    nameserver: "#06b6d4",
+    ssl_cert: "#f43f5e",
     upi_id: "#ec4899",
     phone: "#22c55e",
     bank_acc: "#eab308",
@@ -462,7 +771,7 @@ export default function App() {
 
   const renderFraudRingSvg = () => {
     if (!fraudRing || !fraudRing.nodes?.length) {
-      return <p style={{ padding: 16, color: "#94a3b8" }}>No ingested complaints or indicators yet.</p>;
+      return <div className="empty-state">No ingested complaints or correlated indicators yet.</div>;
     }
 
     const clustersMap = new Map();
@@ -486,20 +795,14 @@ export default function App() {
     orderedClusters.forEach(([cid, cnodes]) => {
       const compNodes = cnodes.filter((n) => n.node_type === "complaint");
       const domNodes = cnodes.filter((n) => n.node_type === "domain");
-      const infraNodes = cnodes.filter((n) => ["hosting_ip", "registrar_asn"].includes(n.node_type));
+      const infraNodes = cnodes.filter((n) => ["hosting_ip", "registrar_asn", "nameserver", "ssl_cert"].includes(n.node_type));
       const payNodes = cnodes.filter((n) => ["upi_id", "phone", "bank_acc"].includes(n.node_type));
 
       const maxRows = Math.max(compNodes.length, domNodes.length, infraNodes.length, payNodes.length, 1);
       const boxHeight = Math.max(88, maxRows * 58 + 38);
       const isSyn = cnodes.some((n) => n.is_syndicate);
 
-      clusterBoxes.push({
-        cid,
-        isSyn,
-        y: yCursor,
-        height: boxHeight,
-        complaintCount: compNodes.length,
-      });
+      clusterBoxes.push({ cid, isSyn, y: yCursor, height: boxHeight, complaintCount: compNodes.length });
 
       const placeCol = (arr, x) => {
         arr.forEach((n, idx) => {
@@ -510,7 +813,6 @@ export default function App() {
       placeCol(domNodes, 410);
       placeCol(infraNodes, 700);
       placeCol(payNodes, 960);
-
       yCursor += boxHeight + 18;
     });
 
@@ -566,7 +868,14 @@ export default function App() {
             const stroke = n.is_shared_pivot ? "#ef4444" : color;
             const lbl = String(n.label || n.id);
             return (
-              <g key={n.id} transform={`translate(${p.x - 102}, ${p.y - 20})`}>
+              <g
+                key={n.id}
+                transform={`translate(${p.x - 102}, ${p.y - 20})`}
+                style={{ cursor: n.node_type === "domain" ? "pointer" : "default" }}
+                onClick={() => {
+                  if (n.node_type === "domain") handleInspectDomain(lbl);
+                }}
+              >
                 <title>{`${n.node_type}: ${lbl}${n.is_shared_pivot ? " (SHARED PIVOT)" : ""}`}</title>
                 <rect
                   width="204"
@@ -591,9 +900,8 @@ export default function App() {
     );
   };
 
-  // Layout coordinates for SVG Mule Transaction Graph
   const renderGraphSvg = () => {
-    if (!graph || !graph.nodes?.length) return <p style={{ padding: 16 }}>No transactions loaded yet.</p>;
+    if (!graph || !graph.nodes?.length) return <div className="empty-state">No UPI / bank transaction logs ingested yet.</div>;
     const origins = graph.nodes.filter((n) => n.in_degree === 0);
     const mules = graph.nodes.filter((n) => n.in_degree > 0 && n.flagged_for_investigation);
     const exits = graph.nodes.filter((n) => n.in_degree > 0 && !n.flagged_for_investigation);
@@ -616,12 +924,10 @@ export default function App() {
             const s = pos[e.source];
             const t = pos[e.target];
             if (!s || !t) return null;
-            const mx = (s.x + t.x) / 2;
-            const my = (s.y + t.y) / 2 - 6;
             return (
               <g key={idx}>
                 <line x1={s.x + 85} y1={s.y} x2={t.x - 95} y2={t.y} stroke="#475569" strokeWidth="2" markerEnd="url(#arrow)" />
-                <text x={mx} y={my} fill="#94a3b8" fontSize="11" textAnchor="middle">
+                <text x={(s.x + t.x) / 2} y={(s.y + t.y) / 2 - 6} fill="#94a3b8" fontSize="11" textAnchor="middle">
                   Rs {e.amount_inr.toLocaleString("en-IN")} ({e.payment_rail})
                 </text>
               </g>
@@ -653,40 +959,38 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <h1>KAAVAL-AI — Cyber Patrolling & Forensic Command Center</h1>
-          <span>Tamil Nadu Police Cyber Crime Wing • Local Offline Core + Sandboxed Capture • Pure EN / Tamil / Tanglish</span>
+          <h1>KAAVAL-AI — Cybercrime Patrolling &amp; Evidentiary Investigation Workbench</h1>
+          <span>Tamil Nadu Police Cyber Crime Wing • Offline Local Core (Zone A) + Sandboxed Capture (Zone B) • EN / Tamil / Tanglish</span>
         </div>
         <div className="zone-pills">
           <span className="pill">Zone A: Offline Core</span>
           <span className="pill blue">Zone B: Sandboxed Playwright</span>
           <button
             type="button"
-            className={`pill ${
-              !monitorStatus?.redis?.connected
-                ? "red"
-                : monitorStatus?.active_drift_domains > 0
-                  ? "amber"
-                  : ""
-            }`}
+            className={`pill ${!monitorStatus?.redis?.connected ? "red" : monitorStatus?.active_drift_domains > 0 ? "amber" : ""}`}
             style={{ cursor: "pointer" }}
             onClick={() => setTab("monitor")}
-            title="View Redis cache & periodic domain monitoring status"
           >
             {monitorStatus?.redis?.connected
-              ? `Redis: OK (${monitorStatus.redis.cached_zone_b_keys} cached) • Monitor: ${monitorStatus.active_drift_domains || 0} alert(s)`
-              : "Redis: Offline • Monitor"}
+              ? `Redis OK • Monitor: ${monitorStatus.active_drift_domains || 0} alert(s)`
+              : "Monitor & Alerts"}
           </button>
           <button
             className="btn"
             disabled={busy || !canIngestScan}
-            title={!canIngestScan ? "Sign in to run the LangGraph investigation pipeline" : "Run 4-agent LangGraph scan"}
+            title={!canIngestScan ? "Sign in to run investigation pipeline" : "Run 4-agent LangGraph scan"}
             onClick={handleRunPipeline}
           >
-            {busy ? "Running..." : "Run Zone B Pipeline"}
+            {busy ? "Working..." : "Run Zone B Pipeline"}
           </button>
-          <a className="btn secondary" href={`${API}/api/download/report`} style={{ textDecoration: "none" }}>
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={!authToken}
+            onClick={() => downloadAuthenticatedFile("/api/download/report", "Kaaval_AI_24Col_Consolidated_Report.xlsx")}
+          >
             Export 24-Col XLSX
-          </a>
+          </button>
         </div>
       </header>
 
@@ -697,10 +1001,13 @@ export default function App() {
               <span className={`role-pill ${authUser.role}`}>{ROLE_LABELS[authUser.role] || authUser.role}</span>
               <strong>{authUser.display_name}</strong>
               <span style={{ color: "#94a3b8" }}>ID: {authUser.officer_id}</span>
-              <span style={{ color: "#64748b" }}>• Permissions: {(authUser.permissions || []).join(", ")}</span>
+              <span style={{ color: "#64748b" }}>• {(authUser.permissions || []).length} permissions active</span>
             </div>
             <div className="auth-controls">
-              <button type="button" className="btn secondary" style={{ padding: "5px 10px", fontSize: 12 }} onClick={handleLogout}>
+              <button type="button" className="btn secondary sm" onClick={loadCore} disabled={loadingCore}>
+                {loadingCore ? "Syncing..." : "Refresh Data"}
+              </button>
+              <button type="button" className="btn secondary sm" onClick={handleLogout}>
                 Sign Out / Switch Role
               </button>
             </div>
@@ -708,13 +1015,12 @@ export default function App() {
         ) : (
           <form className="auth-controls" style={{ width: "100%", justifyContent: "space-between" }} onSubmit={handleLogin}>
             <div className="auth-controls">
-              <strong style={{ color: "#fde047" }}>Station RBAC Sign-In Required for Actions:</strong>
+              <strong style={{ color: "#fde047" }}>Station RBAC Sign-In:</strong>
               <select
                 value={loginUsername}
                 onChange={(e) => {
-                  const preset = STATION_PRESETS.find((p) => p.username === e.target.value);
                   setLoginUsername(e.target.value);
-                  if (preset) setLoginPassword(preset.defaultPass);
+                  setLoginPassword("");
                 }}
               >
                 {STATION_PRESETS.map((p) => (
@@ -728,713 +1034,510 @@ export default function App() {
                 onChange={(e) => setLoginPassword(e.target.value)}
                 placeholder="Station passcode"
               />
-              <button type="submit" className="btn success" disabled={busy} style={{ padding: "6px 12px", fontSize: 12 }}>
+              <button type="submit" className="btn success sm" disabled={busy}>
                 Sign In
               </button>
             </div>
             <span style={{ color: "#94a3b8", fontSize: 11 }}>
-              Seeded roles: analyst_ccw | io_chennai_01 | dig_nodal_tn
+              RBAC Roles: analyst_ccw | io_chennai_01 | dig_nodal_tn | admin_ccw
             </span>
           </form>
         )}
       </section>
 
-      {banner && <div className="alert-msg">{banner}</div>}
-
-      {stats && (
-        <section className="kpi-grid">
-          <div className="kpi"><div className="label">NCRP Complaints</div><div className="val">{stats.total_complaints}</div></div>
-          <div className="kpi"><div className="label">Domains Assessed</div><div className="val cyan">{stats.domains_assessed}</div></div>
-          <div className="kpi"><div className="label">Critical / High Risk</div><div className="val crit">{stats.critical_high_risk}</div></div>
-          <div className="kpi"><div className="label">Officer Verified</div><div className="val ok">{stats.officer_verified}</div></div>
-          <div className="kpi"><div className="label">SHA-256 Vault Records</div><div className="val">{stats.hashed_screenshots}</div></div>
-          <div className="kpi"><div className="label">Mule Accounts Flagged</div><div className="val crit">{stats.flagged_mule_accounts}</div></div>
-        </section>
+      {banner && (
+        <div className={`alert-msg ${banner.type || "info"}`} role="status">
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            className="btn secondary sm"
+            onClick={() => setBanner(null)}
+            aria-label="Dismiss notification"
+          >
+            Dismiss
+          </button>
+        </div>
       )}
 
-      <nav className="tabs">
-        <button className={`tab ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
-          1. Officer Review & Legal Pack
-        </button>
-        <button className={`tab ${tab === "graph" ? "active" : ""}`} onClick={() => setTab("graph")}>
-          2. Fraud-Ring & Mule Graph (NetworkX)
-        </button>
-        <button className={`tab ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
-          3. Zero-Code Policy Editor (rules.yaml)
-        </button>
-        <button className={`tab ${tab === "ingest" ? "active" : ""}`} onClick={() => setTab("ingest")}>
-          4. Ingest NCRP & UPI Files
-        </button>
-        <button className={`tab ${tab === "monitor" ? "active" : ""}`} onClick={() => setTab("monitor")}>
-          5. Domain Monitoring & Drift
-        </button>
-      </nav>
+      {!authToken ? (
+        <div className="card">
+          <h2>Sign In to Access Station Investigation Workbench</h2>
+          <p style={{ fontSize: 13, color: "#94a3b8", marginBottom: 12 }}>
+            Kaaval-AI protects citizen complaint records, SHA-256 evidence artifacts, verification gates, and draft statutory notices behind role-based access control.
+          </p>
+          <WorkflowStepper detail={null} />
+        </div>
+      ) : (
+        <>
+          <KpiDashboard stats={stats} loading={loadingCore} />
+          <WorkflowStepper detail={detail} />
 
-      {tab === "review" && (
-        <div className="split">
-          <div className="card">
-            <h2>Prioritized Cyber Patrolling Queue ({assessments.length})</h2>
-            {assessments.map((a) => (
-              <div
-                key={a.id}
-                className={`queue-item ${selectedId === a.id ? "selected" : ""}`}
-                onClick={() => setSelectedId(a.id)}
-              >
-                <div className="row">
-                  <strong style={{ fontSize: 13 }}>{a.domain}</strong>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span className={`badge ${a.risk_level}`}>{a.risk_level}</span>
+          <nav className="tabs">
+            <button className={`tab ${tab === "review" ? "active" : ""}`} onClick={() => setTab("review")}>
+              1. Case Investigation &amp; Review ({assessments.length})
+            </button>
+            <button className={`tab ${tab === "complaints" ? "active" : ""}`} onClick={() => setTab("complaints")}>
+              2. Complaints &amp; Indicators
+            </button>
+            <button className={`tab ${tab === "graph" ? "active" : ""}`} onClick={() => setTab("graph")}>
+              3. Fraud-Ring &amp; Mule Graph
+            </button>
+            <button className={`tab ${tab === "monitor" ? "active" : ""}`} onClick={() => setTab("monitor")}>
+              4. Monitoring &amp; Alerts
+            </button>
+            <button className={`tab ${tab === "reports" ? "active" : ""}`} onClick={() => setTab("reports")}>
+              5. Reports &amp; Exports
+            </button>
+            <button className={`tab ${tab === "ingest" ? "active" : ""}`} onClick={() => setTab("ingest")}>
+              6. Complaint Intake
+            </button>
+            <button className={`tab ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
+              7. Risk Policy (YAML)
+            </button>
+          </nav>
+
+          {tab === "review" && (
+            <div className="split">
+              <div className="card">
+                <div className="row" style={{ marginBottom: 8 }}>
+                  <h2 style={{ margin: 0 }}>Patrolling Queue ({filteredQueue.length} / {assessments.length})</h2>
+                  {(queueSearch || riskFilter !== "ALL" || verifyFilter !== "ALL" || onlineFilter !== "ALL") && (
                     <button
                       type="button"
-                      title={isNodalOfficer ? "Delete complaint (Nodal Officer)" : "Delete restricted to Nodal Officer (DIG)"}
-                      disabled={busy || !isNodalOfficer}
-                      onClick={(e) => handleDeleteComplaint(a.ncrp_complaint_id, e)}
-                      style={{
-                        background: "transparent",
-                        border: "1px solid #ef444466",
-                        color: "#f87171",
-                        borderRadius: 6,
-                        padding: "1px 6px",
-                        fontSize: 11,
-                        cursor: isNodalOfficer ? "pointer" : "not-allowed",
-                        lineHeight: 1.4,
-                        opacity: isNodalOfficer ? 1 : 0.4,
+                      className="btn secondary sm"
+                      onClick={() => {
+                        setQueueSearch("");
+                        setRiskFilter("ALL");
+                        setVerifyFilter("ALL");
+                        setOnlineFilter("ALL");
                       }}
                     >
-                      ×
+                      Clear Filters
                     </button>
-                  </div>
-                </div>
-                <div className="row" style={{ marginTop: 4, fontSize: 11, color: "#94a3b8" }}>
-                  <span>{a.ncrp_complaint_id} • {a.ai_fraud_type}</span>
-                  <span className={`badge ${a.officer_verification_status === "Confirmed" ? "verified" : "pending"}`}>
-                    {a.officer_verification_status}
-                  </span>
-                </div>
-                <div className="bars">
-                  <RiskBar label="Website Risk" pct={a.website_risk_pct} color="#ef4444" />
-                  <RiskBar label="Payment Risk" pct={a.payment_risk_pct} color="#f59e0b" />
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="card">
-            {!detail ? (
-              <p>Select a domain from the queue to inspect forensic evidence.</p>
-            ) : (
-              <>
-                <div className="row">
-                  <div>
-                    <h2 style={{ marginBottom: 2 }}>{detail.domain}</h2>
-                    <span style={{ fontSize: 12, color: "#94a3b8" }}>
-                      {detail.ncrp_complaint_id} • Language: <strong>{detail.language_tag}</strong> • Correlation: <strong>{detail.correlation_status}</strong>
-                    </span>
-                  </div>
-                  <span className={`badge ${detail.risk_level}`} style={{ fontSize: 13, padding: "5px 12px" }}>
-                    {detail.risk_level} (Web {detail.website_risk_pct}% | Pay {detail.payment_risk_pct}%)
-                  </span>
+                  )}
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginTop: 8 }}>
-                  <h3 style={{ margin: 0 }}>NCRP Complaint Narrative</h3>
-                  <button
-                    type="button"
-                    disabled={busy || !isNodalOfficer}
-                    title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Delete complaint and linked evidence"}
-                    onClick={() =>
-                      handleDeleteComplaint(
-                        detail.ncrp_complaint_id || assessments.find((x) => x.id === selectedId)?.ncrp_complaint_id
-                      )
-                    }
-                    style={{
-                      background: "#7f1d1d",
-                      border: "1px solid #ef4444",
-                      color: "#fecaca",
-                      borderRadius: 6,
-                      padding: "5px 10px",
-                      fontSize: 12,
-                      fontWeight: 600,
-                      cursor: isNodalOfficer ? "pointer" : "not-allowed",
-                      opacity: isNodalOfficer ? 1 : 0.45,
-                    }}
-                  >
-                    Delete Complaint
-                  </button>
-                </div>
-                <div style={{ background: "#020617", padding: 10, borderRadius: 8, fontSize: 13, border: "1px solid #1e293b" }}>
-                  {detail.raw_narrative}
+                <div className="filter-bar">
+                  <input
+                    type="text"
+                    className="input full"
+                    placeholder="Search domain, NCRP ID, or category..."
+                    value={queueSearch}
+                    onChange={(e) => setQueueSearch(e.target.value)}
+                  />
+                  <select value={riskFilter} onChange={(e) => setRiskFilter(e.target.value)}>
+                    <option value="ALL">All Risk Levels</option>
+                    <option value="Critical">Critical Risk</option>
+                    <option value="High">High Risk</option>
+                    <option value="Medium">Medium Risk</option>
+                    <option value="Low">Low Risk</option>
+                  </select>
+                  <select value={verifyFilter} onChange={(e) => setVerifyFilter(e.target.value)}>
+                    <option value="ALL">All Review States</option>
+                    <option value="Pending">Pending Review</option>
+                    <option value="Confirmed">Confirmed</option>
+                    <option value="Modified">Modified</option>
+                    <option value="Requires Further Examination">Requires Examination</option>
+                    <option value="Rejected">Rejected</option>
+                    <option value="Benign/False Positive">Benign / False Positive</option>
+                  </select>
+                  <select value={onlineFilter} onChange={(e) => setOnlineFilter(e.target.value)}>
+                    <option value="ALL">All Availability</option>
+                    <option value="ONLINE">Site Online / Captured</option>
+                    <option value="OFFLINE">Failed Access / Offline</option>
+                  </select>
+                  <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                    <option value="web_risk_desc">Sort: Website Risk ↓</option>
+                    <option value="pay_risk_desc">Sort: Payment Risk ↓</option>
+                    <option value="captured_desc">Sort: Latest Capture ↓</option>
+                    <option value="domain_asc">Sort: Domain A-Z</option>
+                  </select>
                 </div>
 
-                {detail.capture_failure_reason ? (
-                  <div className="offline-banner">
-                    <strong>Offline / Capture Failure Logged (Req d):</strong> {detail.capture_failure_reason}. Content checks dropped from risk denominator; domain/correlation evidence preserved.
+                {loadingCore && assessments.length === 0 ? (
+                  <div className="loading-box">Loading prioritized domain assessments...</div>
+                ) : filteredQueue.length === 0 ? (
+                  <div className="empty-state">
+                    {assessments.length === 0
+                      ? "No assessments processed yet. Ingest complaints and click Run Zone B Pipeline."
+                      : "No investigated domains match your active filters."}
                   </div>
                 ) : (
-                  <>
-                    <h3>Zone B Forensic Screenshot & SHA-256 Chain</h3>
-                    <div className="screenshot-box">
-                      {detail.screenshot_url ? (
-                        <img
-                          src={`${API}${detail.screenshot_url}`}
-                          alt={detail.domain}
-                          onError={(e) => {
-                            e.currentTarget.style.display = "none";
-                          }}
-                        />
-                      ) : (
-                        <p style={{ fontSize: 12, color: "#94a3b8" }}>No screenshot artifact available.</p>
-                      )}
-                      <div style={{ marginTop: 8 }}>
-                        <div className="hash">Screenshot SHA-256: {detail.screenshot_sha256 || "N/A"}</div>
-                        <div className="hash">Vault Chain Hash: {detail.record_hash}</div>
-                      </div>
-                    </div>
-                  </>
-                )}
-
-                {detail.detected_elements?.decoded_qr_payloads?.length > 0 && (
-                  <div className="qr-banner">
-                    <strong>Decoded Embedded UPI QR Payload (pyzbar):</strong>{" "}
-                    <code>{detail.detected_elements.decoded_qr_payloads.join(" | ")}</code>
-                  </div>
-                )}
-
-                <h3>Domain, Hosting & Payment Telemetry</h3>
-                <div className="intel-grid">
-                  <div className="intel-cell"><div className="k">Registrar</div><div className="v">{detail.domain_intel?.registrar || "Unknown"}</div></div>
-                  <div className="intel-cell"><div className="k">Domain Age</div><div className="v">{detail.domain_intel?.domain_age_days ?? "Unknown"} days</div></div>
-                  <div className="intel-cell"><div className="k">Hosting IP / CDN</div><div className="v">{detail.domain_intel?.ip || "N/A"} ({detail.domain_intel?.cdn_proxy || "None"})</div></div>
-                  <div className="intel-cell"><div className="k">Payment Modes</div><div className="v">{(detail.payment_modes || []).join(", ") || "None"}</div></div>
-                  <div className="intel-cell"><div className="k">AI Fraud Type</div><div className="v">{detail.ai_fraud_type} ({Math.round((detail.ai_confidence || 0) * 100)}%)</div></div>
-                  <div className="intel-cell"><div className="k">Final URL</div><div className="v">{detail.final_url || "Offline"}</div></div>
-                </div>
-
-                <h3>LangGraph 4-Agent Decision Trace</h3>
-                {Array.isArray(detail.agent_trace) && detail.agent_trace.length > 0 ? (
-                  <div className="trace-timeline">
-                    {detail.agent_trace.map((step, i) => (
-                      <div key={i} className={`trace-step ${step.status || "completed"}`}>
+                  <div className="queue-scroll">
+                    {filteredQueue.map((a) => (
+                      <div
+                        key={a.id}
+                        className={`queue-item ${selectedId === a.id ? "selected" : ""}`}
+                        onClick={() => setSelectedId(a.id)}
+                      >
                         <div className="row">
-                          <strong>Step {step.step ?? i + 1}: {step.agent}</strong>
-                          <span className={`badge ${step.status === "retried_mobile" ? "Medium" : step.status === "blocked" ? "Critical" : "verified"}`}>
-                            {step.status || "completed"}
+                          <strong style={{ fontSize: 13 }}>{a.domain}</strong>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                            <span className={`badge ${a.risk_level}`}>{a.risk_level}</span>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              style={{ padding: "1px 6px", fontSize: 11 }}
+                              title={canDeleteComplaint ? "Delete complaint" : "Delete restricted to Admin or Nodal Officer"}
+                              disabled={busy || !canDeleteComplaint}
+                              onClick={(e) => handleDeleteComplaint(a.ncrp_complaint_id, e)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                        <div className="row" style={{ marginTop: 4, fontSize: 11, color: "#94a3b8" }}>
+                          <span>{a.ncrp_complaint_id} • {a.officer_final_category || a.ai_fraud_type}</span>
+                        </div>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 5 }}>
+                          <span className={`badge ${badgeStatusClass(a.officer_verification_status)}`}>
+                            {a.officer_verification_status || "Pending"}
+                          </span>
+                          <span className={`badge ${badgeStatusClass(a.nodal_approval_status || "Pending")}`}>
+                            Nodal: {a.nodal_approval_status || "Pending"}
+                          </span>
+                          <span className={`badge ${a.site_online ? "CAPTURED" : "FAILED_ACCESS"}`}>
+                            {a.site_online ? `HTTP ${a.http_status}` : a.capture_failure_reason || "Offline"}
                           </span>
                         </div>
-                        <div style={{ color: "#e2e8f0", marginTop: 4 }}>{step.decision}</div>
-                        {step.details && (
-                          <div className="trace-meta">
-                            {Object.entries(step.details)
-                              .filter(([, v]) => v !== null && v !== undefined && typeof v !== "object")
-                              .slice(0, 6)
-                              .map(([k, v]) => (
-                                <span key={k} className="trace-chip">{k}: {String(v)}</span>
-                              ))}
-                          </div>
-                        )}
+                        <div className="bars">
+                          <RiskBar label="Website Risk" pct={a.website_risk_pct} color="#ef4444" />
+                          <RiskBar label="Payment Risk" pct={a.payment_risk_pct} color="#f59e0b" />
+                        </div>
                       </div>
                     ))}
                   </div>
-                ) : (
-                  <div style={{ fontSize: 12, color: "#94a3b8", padding: "6px 0" }}>
-                    No LangGraph trace recorded for this pre-upgrade assessment. Run the LangGraph pipeline on a new domain to inspect the 4-agent trace.
-                  </div>
                 )}
+              </div>
 
-                <h3>Triggered Red Flags — Confirm / Reject per Indicator</h3>
-                <div className="flag-list">
-                  {[...(detail.website_red_flags || []), ...(detail.payment_red_flags || [])].map((f) => (
-                    <label key={f.rule_id} className="flag-item">
-                      <input
-                        type="checkbox"
-                        checked={confirmedFlags[f.rule_id] ?? true}
-                        onChange={(e) => setConfirmedFlags({ ...confirmedFlags, [f.rule_id]: e.target.checked })}
-                      />
-                      <div>
-                        <strong>[{f.rule_id}] {f.label}</strong> <span style={{ color: "#94a3b8" }}>(wt {f.weight})</span>
-                        <div style={{ color: "#cbd5e1", marginTop: 2 }}>{f.reason}</div>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-
-                <h3>Human-in-the-Loop Officer Verification & Statutory Notices</h3>
-                <div className="form-grid">
-                  <div>
-                    <label style={{ fontSize: 11, color: "#94a3b8" }}>Officer ID</label>
-                    <input className="input" value={officerId} onChange={(e) => setOfficerId(e.target.value)} />
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: "#94a3b8" }}>Verification Status</label>
-                    <select value={verifyStatus} onChange={(e) => setVerifyStatus(e.target.value)}>
-                      <option>Confirmed</option>
-                      <option>Requires Further Examination</option>
-                      <option>Rejected</option>
-                      <option>Benign/False Positive</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: "#94a3b8" }}>Final Fraud Category (21 Official Types)</label>
-                    <select value={finalCat} onChange={(e) => setFinalCat(e.target.value)}>
-                      {FRAUD_CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label style={{ fontSize: 11, color: "#94a3b8" }}>Action Recommended</label>
-                    <select value={actionRec} onChange={(e) => setActionRec(e.target.value)}>
-                      <option>Notice</option>
-                      <option>Block</option>
-                      <option>Verify</option>
-                      <option>Monitor</option>
-                      <option>Other</option>
-                    </select>
-                  </div>
-                </div>
-                <div style={{ marginTop: 8 }}>
-                  <label style={{ fontSize: 11, color: "#94a3b8" }}>Officer Remarks</label>
-                  <input className="input" value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Enter verification notes for statutory record..." />
-                </div>
-
-                <div className="notice-links">
-                  <button
-                    className="btn success"
-                    disabled={busy || !canVerifyDrafts}
-                    title={!canVerifyDrafts ? "Requires Investigating Officer or Nodal Officer role" : "Save verification"}
-                    onClick={handleVerify}
-                  >
-                    Save Officer Verification
-                  </button>
-                  <button
-                    className="btn"
-                    disabled={busy || !canVerifyDrafts || detail.officer_verification_status !== "Confirmed"}
-                    onClick={handleGenerateLegal}
-                    title={!canVerifyDrafts ? "Requires Investigating Officer or Nodal Officer role" : "Unlocked only after Officer confirms this assessment"}
-                  >
-                    Generate Sec 94/106 BNSS & Sec 63 BSA Drafts
-                  </button>
-                </div>
-
-                <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: "#020617", border: "1px solid #1e293b" }}>
-                  <div className="row" style={{ marginBottom: 6 }}>
-                    <strong style={{ fontSize: 12, color: "#cbd5e1" }}>
-                      Nodal Officer (DIG) Sec 79(3)(b) Takedown Approval
-                    </strong>
-                    <span className={`badge ${detail.nodal_approval_status === "Approved" ? "verified" : "pending"}`}>
-                      {detail.nodal_approval_status || "Pending"}
-                      {detail.nodal_approved_by ? ` (${detail.nodal_approved_by})` : ""}
-                    </span>
-                  </div>
-                  <div className="auth-controls">
-                    <input
-                      className="input"
-                      style={{ flex: 1 }}
-                      value={nodalRemarks}
-                      onChange={(e) => setNodalRemarks(e.target.value)}
-                      placeholder="Nodal Officer (DIG) takedown order remarks..."
-                    />
-                    <button
-                      type="button"
-                      className="btn success"
-                      disabled={busy || !isNodalOfficer || detail.officer_verification_status !== "Confirmed"}
-                      title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Approve final Sec 79(3)(b) takedown notice"}
-                      onClick={() => handleNodalApproval("Approved")}
-                    >
-                      Approve Sec 79(3)(b) Takedown
-                    </button>
-                  </div>
-                </div>
-
-                {legalDocs && (
-                  <div className="notice-links" style={{ marginTop: 12 }}>
-                    {legalDocs.section_79_3b_notice && (
-                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_79_3b_notice.split("/").pop()}`}>
-                        Download Sec 79(3)(b) Notice (.docx)
-                      </a>
-                    )}
-                    {legalDocs.section_63_4c_bsa_certificate && (
-                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_63_4c_bsa_certificate.split("/").pop()}`}>
-                        Download Sec 63(4)(c) BSA Part A & B (.docx)
-                      </a>
-                    )}
-                    {legalDocs.section_94_bnss_notice && (
-                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.section_94_bnss_notice.split("/").pop()}`}>
-                        Download Sec 94 BNSS Notice (Records/KYC/CDR) (.docx)
-                      </a>
-                    )}
-                    {legalDocs.optional_bnss_freeze_draft && (
-                      <a className="btn secondary" href={`${API}/api/download/legal/${legalDocs.optional_bnss_freeze_draft.split("/").pop()}`}>
-                        Download Sec 106 BNSS Freeze Draft (.docx)
-                      </a>
-                    )}
-                  </div>
-                )}
-              </>
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === "graph" && (
-        <div className="card">
-          <div className="row" style={{ marginBottom: 10, flexWrap: "wrap" }}>
-            <div>
-              <h2>Unified Fraud-Ring & Infrastructure Correlation (NetworkX)</h2>
-              <span style={{ fontSize: 12, color: "#fde047" }}>
-                {(graphView === "fraud_ring" ? fraudRing?.summary?.disclaimer : graph?.summary?.disclaimer) ||
-                  "Pattern triggers officer investigation only; does not label any individual or account holder as a criminal."}
-              </span>
+              <CaseDetailPanel
+                detail={detail}
+                detailLoading={loadingDetail}
+                busy={busy}
+                screenshotBlobUrl={screenshotBlobUrl}
+                canVerifyDrafts={canVerifyDrafts}
+                canAttachEvidence={canAttachEvidence}
+                canGenerateNotices={canGenerateNotices}
+                isNodalOfficer={isNodalOfficer}
+                canDeleteComplaint={canDeleteComplaint}
+                canVerifyVault={canVerifyVault}
+                officerId={officerId}
+                setOfficerId={setOfficerId}
+                verifyStatus={verifyStatus}
+                setVerifyStatus={setVerifyStatus}
+                finalCat={finalCat}
+                setFinalCat={setFinalCat}
+                actionRec={actionRec}
+                setActionRec={setActionRec}
+                remarks={remarks}
+                setRemarks={setRemarks}
+                nodalRemarks={nodalRemarks}
+                setNodalRemarks={setNodalRemarks}
+                confirmedFlags={confirmedFlags}
+                setConfirmedFlags={setConfirmedFlags}
+                legalDocs={legalDocs}
+                fraudCategories={FRAUD_CATEGORIES}
+                onDeleteComplaint={handleDeleteComplaint}
+                onVerify={handleVerify}
+                onNodalApproval={handleNodalApproval}
+                onGenerateLegal={handleGenerateLegal}
+                onDownloadAuthFile={downloadAuthenticatedFile}
+                onAttachEvidence={handleAttachEvidence}
+                onVerifyVaultChain={() => handleVerifyVaultChain(false)}
+              />
             </div>
-            <div className="subtabs">
-              <button
-                type="button"
-                className={`btn ${graphView === "fraud_ring" ? "" : "secondary"}`}
-                onClick={() => setGraphView("fraud_ring")}
-              >
-                Unified Fraud-Ring (Auto-Correlated)
-              </button>
-              <button
-                type="button"
-                className={`btn ${graphView === "transactions" ? "" : "secondary"}`}
-                onClick={() => setGraphView("transactions")}
-              >
-                UPI / Bank Transaction Flow
-              </button>
-              <button type="button" className="btn secondary" onClick={() => loadGraph(syndicatesOnly)}>
-                Refresh
-              </button>
-            </div>
-          </div>
+          )}
 
-          {graphView === "fraud_ring" ? (
-            <>
-              <div className="row" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-                <div className="legend-row">
-                  {Object.entries(NODE_COLORS).map(([k, col]) => (
-                    <span key={k} className="legend-item">
-                      <span className="legend-dot" style={{ background: col }} />
-                      {k.toUpperCase()}
-                    </span>
-                  ))}
-                  <span className="legend-item">
-                    <span className="legend-dot" style={{ background: "#ef4444", border: "1px solid #fca5a5" }} />
-                    SHARED PIVOT
+          {tab === "complaints" && (
+            <ComplaintsAndIndicatorsTab
+              complaints={complaints}
+              indicators={indicators}
+              assessments={assessments}
+              loading={loadingComplaints}
+              busy={busy}
+              canDeleteComplaint={canDeleteComplaint}
+              onRefresh={loadComplaintsAndIndicators}
+              onInspectAssessment={handleInspectAssessment}
+              onDeleteComplaint={handleDeleteComplaint}
+            />
+          )}
+
+          {tab === "graph" && (
+            <div className="card">
+              <div className="row" style={{ marginBottom: 10 }}>
+                <div>
+                  <h2>Unified Fraud-Ring &amp; Infrastructure Correlation (NetworkX)</h2>
+                  <span style={{ fontSize: 12, color: "#fde047" }}>
+                    {(graphView === "fraud_ring" ? fraudRing?.summary?.disclaimer : graph?.summary?.disclaimer) ||
+                      "Investigative correlation graph only; human verification required before legal action."}
                   </span>
                 </div>
-                <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    checked={syndicatesOnly}
-                    onChange={(e) => {
-                      const val = e.target.checked;
-                      setSyndicatesOnly(val);
-                      loadGraph(val);
-                    }}
-                  />
-                  Syndicate Clusters Only (2+ Complaints)
-                </label>
+                <div className="subtabs">
+                  <button type="button" className={`btn sm ${graphView === "fraud_ring" ? "" : "secondary"}`} onClick={() => setGraphView("fraud_ring")}>
+                    Unified Fraud-Ring
+                  </button>
+                  <button type="button" className={`btn sm ${graphView === "transactions" ? "" : "secondary"}`} onClick={() => setGraphView("transactions")}>
+                    UPI / Bank Transaction Flow
+                  </button>
+                  <button type="button" className="btn secondary sm" onClick={() => loadGraph(syndicatesOnly)}>
+                    Refresh
+                  </button>
+                </div>
               </div>
 
-              {fraudRing?.summary && (
-                <div className="intel-grid" style={{ marginBottom: 10 }}>
-                  <div className="intel-cell"><div className="k">Complaints Mapped</div><div className="v">{fraudRing.summary.total_complaints}</div></div>
-                  <div className="intel-cell"><div className="k">Syndicate Clusters</div><div className="v" style={{ color: "#f87171" }}>{fraudRing.summary.syndicate_cluster_count}</div></div>
-                  <div className="intel-cell"><div className="k">Complaints in Syndicates</div><div className="v">{fraudRing.summary.complaints_in_syndicates}</div></div>
-                  <div className="intel-cell"><div className="k">Shared Pivots</div><div className="v" style={{ color: "#fbbf24" }}>{fraudRing.summary.shared_pivots_count}</div></div>
-                </div>
-              )}
-
-              {renderFraudRingSvg()}
-
-              <h3>Syndicate Clusters ({fraudRing?.syndicate_clusters?.length || 0})</h3>
-              {!fraudRing?.syndicate_clusters?.length ? (
-                <p style={{ fontSize: 12, color: "#94a3b8", marginTop: 6 }}>
-                  No multi-complaint Syndicate Clusters detected yet. When 2+ complaints share a Hosting IP, Registrar+ASN, UPI ID, Phone, Bank Account, or Domain, clusters appear here automatically.
-                </p>
-              ) : (
-                <div className="cluster-grid">
-                  {fraudRing.syndicate_clusters.map((cl) => (
-                    <div
-                      key={cl.cluster_id}
-                      className={`cluster-card ${selectedCluster === cl.cluster_id ? "selected" : ""}`}
-                      style={{ cursor: "pointer" }}
-                      onClick={() => setSelectedCluster(selectedCluster === cl.cluster_id ? null : cl.cluster_id)}
-                    >
-                      <div className="row">
-                        <strong style={{ color: "#fca5a5" }}>{cl.label} ({cl.cluster_id})</strong>
-                        <span className={`badge ${cl.severity}`}>{cl.severity} • {cl.complaint_count} Complaints</span>
-                      </div>
-                      <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 6 }}>{cl.explanation}</div>
-                      <div className="trace-meta" style={{ marginTop: 8 }}>
-                        {cl.complaint_ids.map((cid) => (
-                          <span key={cid} className="trace-chip" style={{ borderColor: "#38bdf866" }}>Case: {cid}</span>
-                        ))}
-                        {cl.domains.map((dom) => (
-                          <span key={dom} className="trace-chip" style={{ borderColor: "#f9731666" }}>{dom}</span>
-                        ))}
-                      </div>
-                      <div className="trace-meta" style={{ marginTop: 6 }}>
-                        {cl.shared_pivots.map((p) => (
-                          <span key={p.node_id} className="trace-chip" style={{ borderColor: "#ef444488", color: "#fecaca" }}>
-                            {p.pivot_type}: {p.value} ({p.linked_complaints.length} cases)
-                          </span>
-                        ))}
-                      </div>
+              {graphView === "fraud_ring" ? (
+                <>
+                  <div className="row" style={{ marginBottom: 8 }}>
+                    <div className="legend-row">
+                      {Object.entries(NODE_COLORS).map(([k, col]) => (
+                        <span key={k} className="legend-item">
+                          <span className="legend-dot" style={{ background: col }} />
+                          {k.toUpperCase()}
+                        </span>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              {renderGraphSvg()}
-              <h3>Investigative Alerts ({graph?.investigative_alerts?.length || 0})</h3>
-              <div className="intel-grid">
-                {(graph?.investigative_alerts || []).map((al) => (
-                  <div key={al.account} className="intel-cell" style={{ borderColor: "#ef4444" }}>
-                    <div className="v" style={{ color: "#fca5a5" }}>{al.account}</div>
-                    <div className="k" style={{ marginTop: 4 }}>
-                      In: Rs {al.total_in_inr.toLocaleString("en-IN")} ({al.in_degree} senders) • Out: Rs {al.total_out_inr.toLocaleString("en-IN")}
-                    </div>
-                    <ul style={{ marginLeft: 16, marginTop: 6, fontSize: 11, color: "#cbd5e1" }}>
-                      {al.triggers.map((t, i) => <li key={i}>{t}</li>)}
-                    </ul>
+                    <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        checked={syndicatesOnly}
+                        onChange={(e) => {
+                          const val = e.target.checked;
+                          setSyndicatesOnly(val);
+                          loadGraph(val);
+                        }}
+                      />
+                      Syndicate Clusters Only (2+ Complaints)
+                    </label>
                   </div>
-                ))}
-              </div>
-            </>
+
+                  {fraudRing?.summary && (
+                    <div className="intel-grid" style={{ marginBottom: 10 }}>
+                      <div className="intel-cell"><div className="k">Complaints Mapped</div><div className="v">{fraudRing.summary.total_complaints}</div></div>
+                      <div className="intel-cell"><div className="k">Syndicate Clusters</div><div className="v" style={{ color: "#f87171" }}>{fraudRing.summary.syndicate_cluster_count}</div></div>
+                      <div className="intel-cell"><div className="k">Complaints in Syndicates</div><div className="v">{fraudRing.summary.complaints_in_syndicates}</div></div>
+                      <div className="intel-cell"><div className="k">Shared Pivots</div><div className="v" style={{ color: "#fbbf24" }}>{fraudRing.summary.shared_pivots_count}</div></div>
+                    </div>
+                  )}
+
+                  {renderFraudRingSvg()}
+
+                  <h3>Syndicate Clusters ({fraudRing?.syndicate_clusters?.length || 0})</h3>
+                  {!fraudRing?.syndicate_clusters?.length ? (
+                    <div className="empty-state">
+                      No multi-complaint syndicate clusters detected yet. Click any domain node above to inspect its case.
+                    </div>
+                  ) : (
+                    <div className="cluster-grid">
+                      {fraudRing.syndicate_clusters.map((cl) => (
+                        <div
+                          key={cl.cluster_id}
+                          className={`cluster-card ${selectedCluster === cl.cluster_id ? "selected" : ""}`}
+                          style={{ cursor: "pointer" }}
+                          onClick={() => setSelectedCluster(selectedCluster === cl.cluster_id ? null : cl.cluster_id)}
+                        >
+                          <div className="row">
+                            <strong style={{ color: "#fca5a5" }}>{cl.label} ({cl.cluster_id})</strong>
+                            <span className={`badge ${cl.severity}`}>{cl.severity} • {cl.complaint_count} Cases</span>
+                          </div>
+                          <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 6 }}>{cl.explanation}</div>
+                          <div className="trace-meta" style={{ marginTop: 8 }}>
+                            {cl.domains.map((dom) => (
+                              <button
+                                key={dom}
+                                type="button"
+                                className="trace-chip"
+                                style={{ borderColor: "#f9731666", cursor: "pointer" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleInspectDomain(dom);
+                                }}
+                              >
+                                Inspect: {dom}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {renderGraphSvg()}
+                  <h3>Investigative Alerts ({graph?.investigative_alerts?.length || 0})</h3>
+                  <div className="intel-grid">
+                    {(graph?.investigative_alerts || []).map((al) => (
+                      <div key={al.account} className="intel-cell" style={{ borderColor: "#ef4444" }}>
+                        <div className="v" style={{ color: "#fca5a5" }}>{al.account}</div>
+                        <div className="k" style={{ marginTop: 4 }}>
+                          In: Rs {al.total_in_inr.toLocaleString("en-IN")} ({al.in_degree} senders) • Out: Rs {al.total_out_inr.toLocaleString("en-IN")}
+                        </div>
+                        <ul style={{ marginLeft: 16, marginTop: 6, fontSize: 11, color: "#cbd5e1" }}>
+                          {al.triggers.map((t, i) => <li key={i}>{t}</li>)}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
           )}
-        </div>
-      )}
 
-      {tab === "rules" && (
-        <div className="card">
-          <div className="row" style={{ marginBottom: 10 }}>
-            <div>
-              <h2>Zero-Code Risk Policy Editor (config/rules.yaml — Section D)</h2>
-              <span style={{ fontSize: 12, color: "#94a3b8" }}>
-                Edit red-flag weights or thresholds live without writing code. Every change is audit-logged in PostgreSQL.
-              </span>
-            </div>
-            <button
-              className="btn success"
-              disabled={busy || !isNodalOfficer}
-              title={!isNodalOfficer ? "Restricted to Nodal Officer (DIG)" : "Save rules.yaml"}
-              onClick={handleSaveRules}
-            >
-              Save & Audit-Log YAML
-            </button>
-          </div>
-          <textarea className="yaml" value={rulesYaml} onChange={(e) => setRulesYaml(e.target.value)} />
-        </div>
-      )}
-
-      {tab === "ingest" && (
-        <div className="form-grid">
-          <div className="card" style={{ border: "1px solid #38bdf8" }}>
-            <h2>Upload Real Citizen Complaint Letter (.pdf / .docx / .doc / .txt)</h2>
-            <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-              Production Station Intake: Extracts URLs, domains, UPI IDs & phones from PDF/Word letters (English, Tamil, Tanglish) and runs live Zone B evidence capture with zero duplicates.
-            </p>
-            <input
-              type="text"
-              className="input"
-              placeholder="Optional NCRP / CSR / Station Ref ID (auto-detected from letter if blank)"
-              value={manualComplaintId}
-              onChange={(e) => setManualComplaintId(e.target.value)}
-              style={{ marginBottom: 10 }}
+          {tab === "monitor" && (
+            <MonitoringTab
+              monitorStatus={monitorStatus}
+              monitorHistory={monitorHistory}
+              monitorAlerts={monitorAlerts}
+              monitorCfgEnabled={monitorCfgEnabled}
+              setMonitorCfgEnabled={setMonitorCfgEnabled}
+              monitorCfgInterval={monitorCfgInterval}
+              setMonitorCfgInterval={setMonitorCfgInterval}
+              driftOnly={driftOnly}
+              setDriftOnly={setDriftOnly}
+              busy={busy}
+              canConfigureMonitoring={canConfigureMonitoring}
+              onRefresh={loadMonitor}
+              onRunMonitor={handleRunMonitor}
+              onSaveConfig={handleSaveMonitorConfig}
+              onAcknowledgeAlert={handleAcknowledgeAlert}
+              onInspectDomain={handleInspectDomain}
             />
-            <input
-              type="file"
-              className="input"
-              accept=".pdf,.docx,.doc,.txt"
-              onChange={(e) => setLetterFile(e.target.files?.[0] || null)}
+          )}
+
+          {tab === "reports" && (
+            <ReportsAndExportsTab
+              assessments={assessments}
+              vaultReport={vaultReport}
+              consolidatedPreview={consolidatedPreview}
+              busy={busy}
+              authToken={authToken}
+              canVerifyVault={canVerifyVault}
+              onDownloadXlsx={() => downloadAuthenticatedFile("/api/download/report", "Kaaval_AI_24Col_Consolidated_Report.xlsx")}
+              onLoadConsolidatedPreview={handleLoadConsolidatedPreview}
+              onVerifyVaultChain={() => handleVerifyVaultChain(false)}
+              onInspectAssessment={handleInspectAssessment}
             />
-            <textarea
-              className="input"
-              rows={4}
-              placeholder="Or paste raw complaint letter text directly (English / Tamil / Tanglish) if not uploading a file..."
-              value={letterText}
-              onChange={(e) => setLetterText(e.target.value)}
-              style={{ marginTop: 10, resize: "vertical", fontFamily: "inherit" }}
-            />
-            <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 13 }}>
-              <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-              Enable local Ollama qwen3.5:4b indicator extraction
-            </label>
-            <label style={{ display: "flex", gap: 8, marginTop: 6, fontSize: 13 }}>
-              <input type="checkbox" checked={autoScanLetter} onChange={(e) => setAutoScanLetter(e.target.checked)} />
-              Auto-run live Zone B scan immediately on upload (incremental — zero duplicates)
-            </label>
-            <button
-              className="btn"
-              style={{ marginTop: 12 }}
-              disabled={busy || !canIngestScan || (!letterFile && !letterText.trim())}
-              title={!canIngestScan ? "Sign in to ingest complaint letters" : "Ingest & investigate"}
-              onClick={() => {
-                const payloadFile =
-                  letterFile ||
-                  new File([letterText.trim()], "pasted_complaint_letter.txt", { type: "text/plain" });
-                const cidParam = manualComplaintId.trim()
-                  ? `&complaint_id=${encodeURIComponent(manualComplaintId.trim())}`
-                  : "";
-                handleUpload(
-                  `/api/ingest/letter?use_llm=${useLlm}&auto_scan=${autoScanLetter}${cidParam}`,
-                  payloadFile,
-                  "Real Citizen Complaint Letter"
-                );
-              }}
-            >
-              Ingest & Investigate Complaint Letter
-            </button>
-          </div>
+          )}
 
-          <div className="card">
-            <h2>Upload NCRP Complaint Export (.xlsx / .csv)</h2>
-            <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-              Extracts URLs, domains, UPI IDs, phones & social handles across Pure English, Pure Tamil & Pure Tanglish using Regex + Ollama qwen3.5:4b.
-            </p>
-            <input type="file" className="input" accept=".xlsx,.csv" onChange={(e) => setNcrpFile(e.target.files?.[0])} />
-            <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 13 }}>
-              <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-              Enable local Ollama qwen3.5:4b structured extraction
-            </label>
-            <button
-              className="btn"
-              style={{ marginTop: 12 }}
-              disabled={busy || !canIngestScan || !ncrpFile}
-              title={!canIngestScan ? "Sign in to ingest NCRP files" : "Ingest NCRP file"}
-              onClick={() => handleUpload(`/api/ingest/ncrp?use_llm=${useLlm}`, ncrpFile, "NCRP Complaints")}
-            >
-              Ingest NCRP File
-            </button>
-          </div>
-
-          <div className="card">
-            <h2>Upload UPI / IMPS Transaction Log (.csv)</h2>
-            <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-              Feeds the NetworkX directed account-to-account graph to flag repeated beneficiaries and fan-in/fan-out patterns for officer review.
-            </p>
-            <input type="file" className="input" accept=".csv" onChange={(e) => setTxnFile(e.target.files?.[0])} />
-            <button
-              className="btn"
-              style={{ marginTop: 12 }}
-              disabled={busy || !canIngestScan || !txnFile}
-              title={!canIngestScan ? "Sign in to ingest transaction logs" : "Ingest transaction log"}
-              onClick={() => handleUpload("/api/ingest/transactions", txnFile, "UPI Transaction Log")}
-            >
-              Ingest Transaction Log
-            </button>
-          </div>
-        </div>
-      )}
-
-      {tab === "monitor" && (
-        <div className="card">
-          <div className="row" style={{ marginBottom: 12, flexWrap: "wrap" }}>
-            <div>
-              <h2>kaaval_redis Cache & Periodic Domain Drift Monitoring (Req p)</h2>
-              <span style={{ fontSize: 12, color: "#94a3b8" }}>
-                Caches Zone B WHOIS/capture results in Redis and re-checks active/flagged domains for takedown, revival, HTTP status changes, and content/title drift.
-              </span>
-            </div>
-            <div className="subtabs">
-              <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 12 }}>
+          {tab === "ingest" && (
+            <div className="form-grid">
+              <div className="card" style={{ border: "1px solid #38bdf8" }}>
+                <h2>Upload Citizen Complaint Letter (.pdf / .docx / .doc / .txt)</h2>
+                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                  Extracts URLs, domains, UPI IDs &amp; phone numbers from English, Tamil, and Tanglish narratives and triggers sandboxed Zone B capture.
+                </p>
                 <input
-                  type="checkbox"
-                  checked={driftOnly}
-                  onChange={(e) => {
-                    const val = e.target.checked;
-                    setDriftOnly(val);
-                    loadMonitor(val);
-                  }}
+                  type="text"
+                  className="input"
+                  placeholder="Optional NCRP / CSR / Station Ref ID (auto-detected if blank)"
+                  value={manualComplaintId}
+                  onChange={(e) => setManualComplaintId(e.target.value)}
+                  style={{ marginBottom: 10 }}
                 />
-                Drift Alerts Only
-              </label>
-              <button type="button" className="btn secondary" onClick={() => loadMonitor(driftOnly)}>
-                Refresh
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy || !canIngestScan}
-                title={!canIngestScan ? "Sign in as Analyst / IO / Nodal Officer to run monitor" : "Run live drift check now"}
-                onClick={handleRunMonitor}
-              >
-                {busy ? "Checking..." : "Run Monitor Now"}
-              </button>
-            </div>
-          </div>
+                <input
+                  type="file"
+                  className="input"
+                  accept=".pdf,.docx,.doc,.txt"
+                  onChange={(e) => setLetterFile(e.target.files?.[0] || null)}
+                />
+                <textarea
+                  className="input"
+                  rows={4}
+                  placeholder="Or paste raw complaint letter text (English / Tamil / Tanglish)..."
+                  value={letterText}
+                  onChange={(e) => setLetterText(e.target.value)}
+                  style={{ marginTop: 10, resize: "vertical" }}
+                />
+                <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
+                  Enable local Ollama extraction (with deterministic regex fallback)
+                </label>
+                <label style={{ display: "flex", gap: 8, marginTop: 6, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={autoScanLetter} onChange={(e) => setAutoScanLetter(e.target.checked)} />
+                  Auto-run live Zone B capture immediately on upload
+                </label>
+                <button
+                  className="btn"
+                  style={{ marginTop: 12 }}
+                  disabled={busy || !canIngestScan || (!letterFile && !letterText.trim())}
+                  onClick={() => {
+                    const payloadFile =
+                      letterFile ||
+                      new File([letterText.trim()], "pasted_complaint_letter.txt", { type: "text/plain" });
+                    const cidParam = manualComplaintId.trim()
+                      ? `&complaint_id=${encodeURIComponent(manualComplaintId.trim())}`
+                      : "";
+                    handleUpload(
+                      `/api/ingest/letter?use_llm=${useLlm}&auto_scan=${autoScanLetter}${cidParam}`,
+                      payloadFile,
+                      "Citizen Complaint Letter"
+                    );
+                  }}
+                >
+                  Ingest &amp; Investigate Letter
+                </button>
+              </div>
 
-          <div className="intel-grid" style={{ marginBottom: 14 }}>
-            <div className="intel-cell">
-              <div className="k">Redis Cache Status</div>
-              <div className="v" style={{ color: monitorStatus?.redis?.connected ? "#4ade80" : "#f87171" }}>
-                {monitorStatus?.redis?.connected ? "Connected" : "Offline"} ({monitorStatus?.redis?.host}:{monitorStatus?.redis?.port})
+              <div className="card">
+                <h2>Upload NCRP Batch Export (.xlsx / .csv)</h2>
+                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                  Batch-ingests structured NCRP complaint spreadsheets with deduplicated indicator extraction.
+                </p>
+                <input type="file" className="input" accept=".xlsx,.csv" onChange={(e) => setNcrpFile(e.target.files?.[0] || null)} />
+                <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
+                  Enable local Ollama extraction assistance
+                </label>
+                <button
+                  className="btn"
+                  style={{ marginTop: 12 }}
+                  disabled={busy || !canIngestScan || !ncrpFile}
+                  onClick={() => handleUpload(`/api/ingest/ncrp?use_llm=${useLlm}`, ncrpFile, "NCRP Export")}
+                >
+                  Ingest NCRP Batch File
+                </button>
               </div>
-            </div>
-            <div className="intel-cell">
-              <div className="k">Zone B Cached Keys / TTL</div>
-              <div className="v">
-                {monitorStatus?.redis?.cached_zone_b_keys ?? 0} keys (DB size {monitorStatus?.redis?.dbsize ?? 0}) • TTL {monitorStatus?.redis?.ttl_seconds ?? 21600}s
-              </div>
-            </div>
-            <div className="intel-cell">
-              <div className="k">Background Scheduler</div>
-              <div className="v">
-                {monitorStatus?.monitor_enabled ? `Active (every ${monitorStatus?.interval_seconds}s)` : "Disabled"}
-              </div>
-            </div>
-            <div className="intel-cell">
-              <div className="k">Snapshots / Drift Alerts</div>
-              <div className="v">
-                {monitorStatus?.total_snapshots ?? 0} snapshots •{" "}
-                <span style={{ color: (monitorStatus?.total_drift_alerts || 0) > 0 ? "#fbbf24" : "#4ade80" }}>
-                  {monitorStatus?.total_drift_alerts ?? 0} drift alerts
-                </span>
-              </div>
-            </div>
-          </div>
 
-          <h3>Domain Monitoring Snapshot History ({monitorHistory.length})</h3>
-          {!monitorHistory.length ? (
-            <p style={{ fontSize: 12, color: "#94a3b8", marginTop: 8 }}>
-              No monitoring snapshots recorded yet. Click "Run Monitor Now" to check active domains.
-            </p>
-          ) : (
-            <div style={{ overflowX: "auto" }}>
-              <table className="monitor-table">
-                <thead>
-                  <tr>
-                    <th>Domain</th>
-                    <th>Alert</th>
-                    <th>Online (Base -&gt; Live)</th>
-                    <th>HTTP (Base -&gt; Live)</th>
-                    <th>Title / Content Drift</th>
-                    <th>Trigger</th>
-                    <th>Checked At</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {monitorHistory.map((row) => (
-                    <tr key={row.id}>
-                      <td><strong>{row.domain}</strong></td>
-                      <td><span className={`badge ${row.alert_type}`}>{row.alert_type}</span></td>
-                      <td>{String(row.baseline_site_online)} -&gt; {String(row.live_site_online)}</td>
-                      <td>{row.baseline_http_status ?? "N/A"} -&gt; {row.live_http_status ?? "Offline"}</td>
-                      <td>
-                        {row.drift_summary?.html_hash_changed ? "HTML changed" : "HTML stable"}
-                        {row.drift_summary?.changes?.includes("title_drift") ? " • Title changed" : ""}
-                        {row.capture_failure_reason ? ` • ${row.capture_failure_reason}` : ""}
-                      </td>
-                      <td>{row.trigger_source}</td>
-                      <td>{row.checked_at ? new Date(row.checked_at).toLocaleString() : ""}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <div className="card">
+                <h2>Upload UPI / IMPS Transaction Log (.csv)</h2>
+                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                  Feeds the NetworkX directed account-to-account mule graph for fan-in/fan-out investigation alerts.
+                </p>
+                <input type="file" className="input" accept=".csv" onChange={(e) => setTxnFile(e.target.files?.[0] || null)} />
+                <button
+                  className="btn"
+                  style={{ marginTop: 12 }}
+                  disabled={busy || !canIngestScan || !txnFile}
+                  onClick={() => handleUpload("/api/ingest/transactions", txnFile, "UPI Transaction Log")}
+                >
+                  Ingest Transaction Log
+                </button>
+              </div>
             </div>
           )}
-        </div>
+
+          {tab === "rules" && (
+            <div className="card">
+              <div className="row" style={{ marginBottom: 10 }}>
+                <div>
+                  <h2>Risk &amp; Threat-Feed Policy Editor (config/rules.yaml)</h2>
+                  <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                    Configure website &amp; payment rule weights, risk thresholds, and threat-intelligence sources cleanly with audit logging.
+                  </span>
+                </div>
+                <button
+                  className="btn success"
+                  disabled={busy || !canConfigurePolicy}
+                  title={!canConfigurePolicy ? "Restricted to Admin or Nodal Officer (DIG)" : "Save rules.yaml"}
+                  onClick={handleSaveRules}
+                >
+                  Save &amp; Audit-Log YAML
+                </button>
+              </div>
+              <textarea className="yaml" value={rulesYaml} onChange={(e) => setRulesYaml(e.target.value)} />
+            </div>
+          )}
+        </>
       )}
     </div>
   );

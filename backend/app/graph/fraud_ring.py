@@ -1,8 +1,10 @@
 import ipaddress
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 import networkx as nx
 
+from backend.app.agents.correlator import PUBLIC_DNS_PROVIDERS, check_typosquat
 from backend.app.db.connection import get_db_conn
 
 GENERIC_REGISTRAR_MARKERS = (
@@ -111,6 +113,8 @@ def build_fraud_ring_graph(
                 SELECT DISTINCT ON (LOWER(i.normalized_value))
                     LOWER(i.normalized_value) AS domain,
                     e.domain_intel,
+                    e.redirect_chain,
+                    e.final_url,
                     r.risk_level,
                     r.ai_fraud_type
                 FROM evidence_vault e
@@ -177,7 +181,8 @@ def build_fraud_ring_graph(
             _add_typed_node(G, n_id, "bank_acc", val)
             _add_typed_edge(G, c_node, n_id, "REPORTED_BANK_ACC")
 
-    # 3. Link Domains -> Hosting IP & Registrar+ASN from latest evidence_vault telemetry
+    # 3. Link Domains -> Hosting IPs, Nameservers, SSL Certs, Registrar+ASN & Redirects
+    all_reported_domains: List[str] = sorted(domain_complaints.keys())
     for row in domain_intel_rows:
         dom = row["domain"]
         if dom in IGNORED_SOCIAL_DOMAINS:
@@ -196,19 +201,48 @@ def build_fraud_ring_graph(
             fraud_type=row["ai_fraud_type"],
         )
 
-        ip_val = str(intel.get("ip") or "").strip()
         cdn_proxy = str(intel.get("cdn_proxy") or "None")
-        if _is_valid_public_ip(ip_val):
-            ip_node = f"hosting_ip:{ip_val}"
-            _add_typed_node(
-                G,
-                ip_node,
-                "hosting_ip",
-                ip_val,
-                is_cdn=(cdn_proxy not in ("", "None")),
-                cdn_proxy=cdn_proxy,
-            )
-            _add_typed_edge(G, d_node, ip_node, "RESOLVES_TO_IP")
+        ips_list = list(dict.fromkeys(
+            [str(x).strip() for x in (intel.get("dns_a") or []) if x]
+            + ([str(intel.get("ip")).strip()] if intel.get("ip") else [])
+        ))
+        for ip_val in ips_list:
+            if _is_valid_public_ip(ip_val):
+                ip_node = f"hosting_ip:{ip_val}"
+                _add_typed_node(
+                    G,
+                    ip_node,
+                    "hosting_ip",
+                    ip_val,
+                    is_cdn=(cdn_proxy not in ("", "None")),
+                    cdn_proxy=cdn_proxy,
+                )
+                _add_typed_edge(G, d_node, ip_node, "RESOLVES_TO_IP")
+
+        # Shared non-generic nameservers
+        for ns in (intel.get("dns_ns") or []):
+            ns_low = str(ns).strip().lower()
+            if ns_low and not any(pub in ns_low for pub in PUBLIC_DNS_PROVIDERS):
+                ns_node = f"nameserver:{ns_low}"
+                _add_typed_node(G, ns_node, "nameserver", ns_low)
+                _add_typed_edge(G, d_node, ns_node, "USES_NAMESERVER")
+
+        # Shared SSL certificate SHA-256 fingerprint
+        ssl_fp = str(intel.get("ssl_sha256_fingerprint") or "").strip().lower()
+        if ssl_fp:
+            ssl_node = f"ssl_cert:{ssl_fp[:16]}"
+            _add_typed_node(G, ssl_node, "ssl_cert", f"SSL:{ssl_fp[:16]}", ssl_issuer=intel.get("ssl_issuer"))
+            _add_typed_edge(G, d_node, ssl_node, "USES_SSL_CERT")
+
+        # Redirect-linked domains
+        for u in list(row.get("redirect_chain") or []) + ([row.get("final_url")] if row.get("final_url") else []):
+            if not u:
+                continue
+            r_host = (urlparse(u).hostname or "").lower().removeprefix("www.")
+            if r_host and r_host != dom and "." in r_host and r_host not in IGNORED_SOCIAL_DOMAINS:
+                r_node = f"domain:{r_host}"
+                _add_typed_node(G, r_node, "domain", r_host)
+                _add_typed_edge(G, d_node, r_node, "REDIRECTS_TO_DOMAIN")
 
         reg_asn = _clean_registrar_asn(intel)
         if reg_asn:
@@ -222,6 +256,21 @@ def build_fraud_ring_graph(
                 asn=intel.get("asn") or intel.get("hosting_provider"),
             )
             _add_typed_edge(G, d_node, ra_node, "REGISTERED_ON_INFRA")
+
+    # 3b. Link TLD / typographical domain variations among reported domains
+    for idx_i, d1 in enumerate(all_reported_domains):
+        peers = all_reported_domains[idx_i + 1:]
+        if not peers:
+            continue
+        sim = check_typosquat(d1, candidate_domains=peers)
+        matched = sim.get("matched_brand")
+        if sim.get("is_lookalike") and matched and matched in peers:
+            _add_typed_edge(
+                G,
+                f"domain:{d1}",
+                f"domain:{matched}",
+                (sim.get("match_type") or "LOOKALIKE").upper(),
+            )
 
     # 4. Optionally link uploaded UPI/IMPS transactions into the same graph
     for tx in txn_rows:
@@ -286,7 +335,7 @@ def build_fraud_ring_graph(
                     reachable_complaints.update(domain_complaints.get(G.nodes[nb]["label"], set()))
 
             is_pivot = len(reachable_complaints) >= 2 or len(direct_domains) >= 2 or len(neighbors) >= 2
-            if is_pivot and (len(reachable_complaints) >= 2 or ntype in ("hosting_ip", "registrar_asn", "upi_id", "phone", "bank_acc")):
+            if is_pivot and (len(reachable_complaints) >= 2 or ntype in ("hosting_ip", "nameserver", "ssl_cert", "registrar_asn", "upi_id", "phone", "bank_acc")):
                 if len(reachable_complaints) >= 2 or len(direct_domains) >= 2:
                     pivot_types_seen.add(ntype)
                     shared_pivots.append({
