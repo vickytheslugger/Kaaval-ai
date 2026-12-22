@@ -4,8 +4,12 @@ from datetime import datetime, timezone
 import io
 import json
 import os
+from pathlib import Path
 from typing import Any, List, Optional
 import uuid
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", encoding="utf-8-sig")
 import pandas as pd
 import yaml
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile

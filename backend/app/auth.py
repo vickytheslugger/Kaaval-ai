@@ -7,6 +7,7 @@ import secrets
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from argon2 import PasswordHasher
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 
 from backend.app.cache.redis_client import get_redis_client
 
-load_dotenv(encoding="utf-8-sig")
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", encoding="utf-8-sig")
 
 TOKEN_TTL_SECONDS = int(os.getenv("KAAVAL_TOKEN_TTL_SECONDS", "43200"))  # 12 hours
 MIN_SECRET_LENGTH = 32
