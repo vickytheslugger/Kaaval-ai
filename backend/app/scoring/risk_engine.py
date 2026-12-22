@@ -290,6 +290,7 @@ def classify_fraud_type(
     is_lookalike: bool,
     blacklist_status: str,
     has_corroborating_evidence: bool = True,
+    use_llm: bool = True,
 ) -> Tuple[str, str, float]:
     res = classify_fraud_type_with_metadata(
         domain=domain,

@@ -12,7 +12,6 @@ from backend.app.agents.correlator import (
 )
 from backend.app.agents.extractor import (
     detect_narrative_language,
-    extract_domain,
     extract_indicators_with_metadata,
 )
 from backend.app.agents.platforms import is_social_platform_domain
