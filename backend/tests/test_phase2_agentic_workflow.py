@@ -15,6 +15,7 @@ from backend.app.agents.workflow import (
     run_agentic_investigation,
 )
 from backend.app.auth import get_current_user
+from backend.app.scoring.risk_engine import classify_fraud_type
 
 
 class _AgenticFakeCursor:
@@ -356,6 +357,60 @@ class TestPhase2AgenticLangGraphWorkflow(unittest.TestCase):
         self.assertGreater(len(assessment["decision_log"]), 0)
         self.assertEqual(assessment["errors"], [])
         self.assertEqual(len(assessment["agent_trace"]), 4)
+
+    def test_05_classify_fraud_type_accepts_use_llm_flag(self) -> None:
+        # Offline mode (use_llm=False) returns deterministic fallback without calling Ollama
+        with patch("backend.app.scoring.risk_engine.classify_with_local_ollama") as mock_llm:
+            wt_off, ft_off, conf_off = classify_fraud_type(
+                domain="obscure-portal.example",
+                narrative="Suspicious uncategorized message.",
+                page_title="Portal",
+                visible_text="Enter details",
+                is_benign=False,
+                is_established_clean=False,
+                website_risk_pct=20.0,
+                payment_risk_pct=0.0,
+                is_lookalike=False,
+                blacklist_status="Not Found",
+                has_corroborating_evidence=False,
+                use_llm=False,
+            )
+            mock_llm.assert_not_called()
+        self.assertEqual(ft_off, "Suspicious website - category undetermined")
+        self.assertEqual(wt_off, "Suspicious website - category undetermined")
+        self.assertLess(conf_off, 0.7)
+
+        # Online mode (use_llm=True) passes through to local Ollama fallback when needed
+        with patch(
+            "backend.app.scoring.risk_engine.classify_with_local_ollama",
+            return_value={
+                "website_type": "Phishing website",
+                "fraud_type": "Phishing website",
+                "confidence": 0.91,
+                "ai_used": True,
+                "ai_fallback_used": False,
+                "uncertainty": "low",
+                "uncertainty_reason": "",
+            },
+        ) as mock_llm:
+            wt_on, ft_on, conf_on = classify_fraud_type(
+                domain="obscure-portal.example",
+                narrative="Suspicious uncategorized message.",
+                page_title="Portal",
+                visible_text="Enter details",
+                is_benign=False,
+                is_established_clean=False,
+                website_risk_pct=20.0,
+                payment_risk_pct=0.0,
+                is_lookalike=False,
+                blacklist_status="Not Found",
+                has_corroborating_evidence=False,
+                use_llm=True,
+            )
+            mock_llm.assert_called_once()
+        self.assertEqual(ft_on, "Phishing website")
+        self.assertEqual(wt_on, "Phishing website")
+        self.assertAlmostEqual(conf_on, 0.91)
 
 
 if __name__ == "__main__":
