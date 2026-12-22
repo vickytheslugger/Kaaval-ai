@@ -239,6 +239,12 @@ textarea.yaml { font-family: Consolas, monospace; font-size: 12px; min-height: 4
 }
 .trace-step.retried_mobile { border-left-color: #f59e0b; }
 .trace-step.blocked { border-left-color: #ef4444; }
+.decision-item {
+  background: var(--panel); border: 1px solid var(--border); border-left: 3px solid #64748b;
+  border-radius: 6px; padding: 8px 10px;
+}
+.decision-item.triggered { border-left-color: #38bdf8; }
+.decision-item.capped { border-left-color: #f59e0b; }
 .trace-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .trace-chip {
   font-size: 11px; padding: 2px 7px; border-radius: 6px;

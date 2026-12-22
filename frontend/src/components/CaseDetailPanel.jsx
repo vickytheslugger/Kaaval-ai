@@ -542,36 +542,124 @@ export function CaseDetailPanel({
             </div>
           )}
 
-          <h3>LangGraph 4-Agent Decision Trace</h3>
-          {Array.isArray(detail.agent_trace) && detail.agent_trace.length > 0 ? (
-            <div className="trace-timeline">
-              {detail.agent_trace.map((step, i) => (
-                <div key={i} className={`trace-step ${step.status || "completed"}`}>
-                  <div className="row">
-                    <strong>Step {step.step ?? i + 1}: {step.agent}</strong>
-                    <span className={`badge ${step.status === "retried_mobile" ? "Medium" : step.status === "blocked" ? "Critical" : "verified"}`}>
-                      {step.status || "completed"}
-                    </span>
+          <h3>LangGraph Agentic Workflow &amp; Decision Log</h3>
+          {(() => {
+            const traceList = Array.isArray(detail.agent_trace) ? detail.agent_trace : [];
+            const lastDetails = traceList.length > 0 ? (traceList[traceList.length - 1]?.details || {}) : {};
+            const decisionLog = Array.isArray(detail.decision_log) && detail.decision_log.length > 0
+              ? detail.decision_log
+              : (Array.isArray(lastDetails.decision_log) ? lastDetails.decision_log : []);
+            const relatedDomains = Array.isArray(detail.related_domain_investigations) && detail.related_domain_investigations.length > 0
+              ? detail.related_domain_investigations
+              : (Array.isArray(lastDetails.related_domain_investigations) ? lastDetails.related_domain_investigations : []);
+            const deepPayment = (detail.deep_payment_analysis && detail.deep_payment_analysis.performed)
+              ? detail.deep_payment_analysis
+              : (lastDetails.deep_payment_analysis || {});
+
+            return (
+              <>
+                {deepPayment?.performed && (
+                  <div className="disclaimer-box" style={{ marginBottom: 10 }}>
+                    <strong>Deep Payment Analysis Triggered (Pass {deepPayment.attempt ?? 1}):</strong>{" "}
+                    Gateway=<code>{deepPayment.gateway || "Not Identified"}</code> ({deepPayment.gateway_status || "Unknown"}) •
+                    VPAs: {deepPayment.upi_vpa_count ?? 0} • Crypto: {deepPayment.crypto_count ?? 0} •
+                    Payment Links: {deepPayment.payment_links_count ?? 0} • QRs: {deepPayment.qr_count ?? 0}
                   </div>
-                  <div style={{ color: "#e2e8f0", marginTop: 4 }}>{step.decision}</div>
-                  {step.details && (
-                    <div className="trace-meta">
-                      {Object.entries(step.details)
-                        .filter(([, v]) => v !== null && v !== undefined && typeof v !== "object")
-                        .slice(0, 6)
-                        .map(([k, v]) => (
-                          <span key={k} className="trace-chip">{k}: {String(v)}</span>
-                        ))}
+                )}
+
+                {relatedDomains.length > 0 && (
+                  <div style={{ marginBottom: 10, padding: 10, borderRadius: 8, background: "#020617", border: "1px solid #1e293b" }}>
+                    <strong style={{ fontSize: 12, color: "#7dd3fc" }}>
+                      Related Suspect Domains Investigated (Depth-Limited: {relatedDomains.length})
+                    </strong>
+                    <div className="qr-grid" style={{ marginTop: 6 }}>
+                      {relatedDomains.map((rd, idx) => (
+                        <div key={`${rd.domain}-${idx}`} className="qr-card">
+                          <div className="row">
+                            <strong>{rd.domain}</strong>
+                            <span className={`badge ${rd.ssrf_blocked ? "FAILED_ACCESS" : rd.risk_level || "pending"}`}>
+                              {rd.ssrf_blocked ? "SSRF Blocked" : `${rd.risk_level || "Low"} (${rd.website_risk_pct ?? 0}%/${rd.payment_risk_pct ?? 0}%)`}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
+                            Source: {rd.source} • Depth: {rd.depth}/{rd.max_depth ?? 2} • HTTP: {rd.http_status ?? "Offline"}
+                          </div>
+                        </div>
+                      ))}
                     </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-state" style={{ padding: 12 }}>
-              No LangGraph agent trace recorded for this pre-upgrade assessment.
-            </div>
-          )}
+                  </div>
+                )}
+
+                {decisionLog.length > 0 && (
+                  <div style={{ marginBottom: 12, padding: 10, borderRadius: 8, background: "#020617", border: "1px solid #1e293b" }}>
+                    <strong style={{ fontSize: 12, color: "#cbd5e1" }}>
+                      Conditional Routing Decisions ({decisionLog.length})
+                    </strong>
+                    <div className="trace-timeline" style={{ marginTop: 6 }}>
+                      {decisionLog.map((dec, idx) => (
+                        <div
+                          key={dec.seq || idx}
+                          className={`decision-item ${dec.condition === "depth_or_loop_cap_reached" ? "capped" : dec.triggered ? "triggered" : "skipped"}`}
+                        >
+                          <div className="row">
+                            <strong style={{ fontSize: 11.5 }}>{dec.edge || `${dec.from_node} -> ${dec.to_node}`}</strong>
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              {dec.attempt != null && dec.cap_limit != null && (
+                                <span className="trace-chip">Pass {dec.attempt}/{dec.cap_limit}</span>
+                              )}
+                              <span className={`badge ${dec.condition === "depth_or_loop_cap_reached" ? "Requires" : dec.triggered ? "CAPTURED" : "pending"}`}>
+                                {dec.condition}
+                              </span>
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "#cbd5e1", marginTop: 3 }}>{dec.reason}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {traceList.length > 0 ? (
+                  <div className="trace-timeline">
+                    {traceList.map((step, i) => (
+                      <div key={i} className={`trace-step ${step.status || "completed"}`}>
+                        <div className="row">
+                          <strong>Step {step.step ?? i + 1}: {step.agent}</strong>
+                          <span className={`badge ${step.status === "retried_mobile" ? "Medium" : step.status === "blocked" ? "Critical" : "verified"}`}>
+                            {step.status || "completed"}
+                          </span>
+                        </div>
+                        <div style={{ color: "#e2e8f0", marginTop: 4 }}>{step.decision}</div>
+                        {Array.isArray(step.sub_actions) && step.sub_actions.length > 0 && (
+                          <div className="trace-meta" style={{ marginTop: 6 }}>
+                            {step.sub_actions.map((sa, sIdx) => (
+                              <span key={sIdx} className="trace-chip">
+                                ↳ {sa.action}: {sa.reason}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {step.details && (
+                          <div className="trace-meta">
+                            {Object.entries(step.details)
+                              .filter(([, v]) => v !== null && v !== undefined && typeof v !== "object")
+                              .slice(0, 6)
+                              .map(([k, v]) => (
+                                <span key={k} className="trace-chip">{k}: {String(v)}</span>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="empty-state" style={{ padding: 12 }}>
+                    No LangGraph agent trace recorded for this pre-upgrade assessment.
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </>
       )}
 
