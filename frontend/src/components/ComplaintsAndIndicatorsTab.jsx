@@ -41,7 +41,19 @@ export function ComplaintsAndIndicatorsTab({
     const q = search.trim().toLowerCase();
     return (indicators || []).filter((ind) => {
       if (indTypeFilter !== "ALL" && ind.indicator_type !== indTypeFilter) return false;
-      if (corrFilter !== "ALL" && (ind.correlation_status || "New") !== corrFilter) return false;
+      if (corrFilter !== "ALL") {
+        if (corrFilter === "Under Monitoring" && !ind.under_monitoring && ind.correlation_status !== "Under Monitoring") {
+          return false;
+        } else if (corrFilter === "Previously Actioned" && !ind.previously_actioned && ind.correlation_status !== "Previously Actioned") {
+          return false;
+        } else if (
+          corrFilter !== "Under Monitoring" &&
+          corrFilter !== "Previously Actioned" &&
+          (ind.correlation_status || "New") !== corrFilter
+        ) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         String(ind.normalized_value || "").toLowerCase().includes(q) ||
@@ -107,6 +119,8 @@ export function ComplaintsAndIndicatorsTab({
               <option value="upi_id">UPI ID</option>
               <option value="bank_acc">Bank Account</option>
               <option value="ifsc">IFSC</option>
+              <option value="crypto_wallet">Crypto Wallet</option>
+              <option value="social_handle">Social Handle / Profile</option>
               <option value="phone">Phone</option>
               <option value="email">Email</option>
             </select>
@@ -115,6 +129,8 @@ export function ComplaintsAndIndicatorsTab({
               <option value="New">New</option>
               <option value="Correlated">Correlated</option>
               <option value="Previously Reported">Previously Reported</option>
+              <option value="Previously Actioned">Previously Actioned</option>
+              <option value="Under Monitoring">Under Monitoring</option>
               <option value="Syndicate">Syndicate</option>
             </select>
           </>
@@ -165,6 +181,12 @@ export function ComplaintsAndIndicatorsTab({
                         <span className="badge pending">Unscanned</span>
                       )}{" "}
                       <span className="badge pending">{c.primary_verification_status || "Pending"}</span>
+                      {c.under_monitoring && (
+                        <> <span className="badge UNDER_MONITORING">Under Monitoring</span></>
+                      )}
+                      {c.previously_actioned && (
+                        <> <span className="badge PREVIOUSLY_ACTIONED">Previously Actioned</span></>
+                      )}
                     </td>
                     <td style={{ fontSize: 11 }}>{c.ingested_at ? new Date(c.ingested_at).toUTCString() : "N/A"}</td>
                     <td>
@@ -221,6 +243,12 @@ export function ComplaintsAndIndicatorsTab({
                       <span className={`badge ${ind.correlation_status && ind.correlation_status !== "New" ? "High" : "pending"}`}>
                         {ind.correlation_status || "New"}
                       </span>
+                      {ind.under_monitoring && (
+                        <> <span className="badge UNDER_MONITORING">Under Monitoring</span></>
+                      )}
+                      {ind.previously_actioned && (
+                        <> <span className="badge PREVIOUSLY_ACTIONED">Previously Actioned</span></>
+                      )}
                     </td>
                     <td style={{ fontSize: 11 }}>{ind.first_seen ? new Date(ind.first_seen).toUTCString() : ""}</td>
                     <td>

@@ -12,15 +12,13 @@ import pymupdf
 from docx import Document
 from fastapi.testclient import TestClient
 
-from backend.app import auth, security  # noqa: E402
+from backend.app import auth  # noqa: E402
 from backend.app.agents.zone_b_client import save_zone_b_evidence  # noqa: E402
 from backend.app.evidence.vault import (  # noqa: E402
-    CHAIN_OF_CUSTODY_DISCLAIMER,
     compute_bytes_sha256,
     compute_manifest_sha256,
     verify_evidence_vault_integrity,
 )
-from backend.app.legal import doc_generator  # noqa: E402
 from backend.app.main import app  # noqa: E402
 
 

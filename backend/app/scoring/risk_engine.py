@@ -1,13 +1,12 @@
 import re
 import json
 import yaml
-import httpx
-from urllib.parse import urlparse
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
 from backend.app.agents.correlator import correlate_infrastructure_and_redirects
 from backend.app.agents.local_ai import classify_with_local_ollama
+from backend.app.agents.platforms import is_social_platform_domain
 from backend.app.scoring.payment_intel import (
     MERCHANT_VPA_PREFIXES,
     RECOGNISED_PAYMENT_GATEWAYS,
@@ -690,7 +689,6 @@ def score_payment_risk(
     qr_summary = pay["qr_summary"]
     has_payment_context = bool(pay["has_payment_context"])
     gateway_status = pay["gateway_status"]
-    gateway_name = pay["gateway"]
     gateway_domain = pay["gateway_domain"]
     personal_upi = bool(pay["personal_upi"])
     personal_upi_conf = pay["personal_upi_confidence"]
@@ -980,6 +978,61 @@ def evaluate_dual_risk_in_memory(
     rules: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Pure dual risk evaluation (Website + Payment scored separately) without requiring DB persistence."""
+    if is_social_platform_domain(domain):
+        return {
+            "domain": domain,
+            "site_online": bool(zone_b.get("site_online")),
+            "capture_failure_reason": zone_b.get("capture_failure_reason"),
+            "platform_excluded": True,
+            "website_risk_pct": 0.0,
+            "confirmed_website_risk_pct": 0.0,
+            "suspected_website_risk_pct": 0.0,
+            "payment_risk_pct": 0.0,
+            "confirmed_payment_risk_pct": 0.0,
+            "suspected_payment_risk_pct": 0.0,
+            "risk_level": "Low",
+            "ai_website_type": "Social/Messaging Platform Excluded (Track Profile/Channel Only)",
+            "ai_fraud_type": "Other cyber-fraud website",
+            "ai_confidence": 0.0,
+            "ai_used": False,
+            "ai_fallback_used": False,
+            "ai_uncertainty": "low",
+            "ai_uncertainty_reason": "Hosting social/messaging platform domain excluded; investigate profile/channel/number instead.",
+            "blacklist_only_match": False,
+            "narrative_fraud_context": extract_narrative_fraud_context(narrative),
+            "action_recommended": "Monitor",
+            "website_flags_count": 0,
+            "website_applicable_rules_count": 0,
+            "website_triggered_rules_count": 0,
+            "website_confirmed_flags_count": 0,
+            "website_suspected_flags_count": 0,
+            "payment_flags_count": 0,
+            "payment_applicable_rules_count": 0,
+            "payment_triggered_rules_count": 0,
+            "payment_confirmed_flags_count": 0,
+            "payment_suspected_flags_count": 0,
+            "applicable_rules_count": 0,
+            "triggered_rules_count": 0,
+            "website_red_flags": [],
+            "confirmed_website_flags": [],
+            "suspected_website_flags": [],
+            "payment_red_flags": [],
+            "confirmed_payment_flags": [],
+            "suspected_payment_flags": [],
+            "payment_intel": {
+                "payment_modes": [],
+                "gateway": "Not Applicable",
+                "gateway_domain": None,
+                "beneficiary_visible": False,
+                "anonymous_payment": False,
+                "suspicious_payment": False,
+                "illegal_gateway_indicator": False,
+                "flagged_keywords": [],
+            },
+            "suspicious_payment": False,
+            "illegal_gateway_indicator": False,
+            "web_confirmed_weight": 0.0,
+        }
     cfg = rules or load_rules()
     thresholds = cfg["thresholds"]
     corr_sig = correlation_signals or {}

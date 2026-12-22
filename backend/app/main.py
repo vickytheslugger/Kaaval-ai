@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import io
 import json
 import os
-from typing import Optional
+from typing import Any, List, Optional
 import uuid
 import pandas as pd
 import yaml
@@ -21,14 +21,13 @@ from backend.app.auth import (
     issue_access_token,
     list_public_roles,
     require_permissions,
-    require_roles,
     revoke_token,
     validate_security_configuration,
 )
-from backend.app.cache.redis_client import get_redis_status
 from backend.app.db.connection import get_db_conn
 from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators
+from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.agents.correlator import correlate_indicator
 from backend.app.agents.workflow import run_agentic_investigation
 from backend.app.evidence.vault import (
@@ -39,6 +38,7 @@ from backend.app.evidence.vault import (
 from backend.app.intelligence.threat_intel import lookup_threat_intelligence, sync_configured_threat_feeds
 from backend.app.monitoring.domain_monitor import (
     acknowledge_monitoring_alert,
+    get_domain_operational_statuses,
     get_monitoring_config,
     get_monitoring_status,
     list_monitoring_alerts,
@@ -49,7 +49,6 @@ from backend.app.monitoring.domain_monitor import (
     update_monitoring_config,
 )
 from backend.app.security import (
-    BASE_DIR,
     DATASETS_DIR,
     EVIDENCE_DIR,
     LEGAL_DIR,
@@ -423,7 +422,7 @@ def list_complaints(
                        COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', 'EN/TA/Tanglish') AS language_tag,
                        COUNT(DISTINCT i.id) AS indicator_count,
                        COUNT(DISTINCT CASE WHEN i.indicator_type = 'domain' THEN i.normalized_value END) AS domain_count,
-                       COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc') THEN i.normalized_value END) AS payment_indicator_count,
+                       COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc', 'crypto_wallet') THEN i.normalized_value END) AS payment_indicator_count,
                        COALESCE(ARRAY_AGG(DISTINCT i.normalized_value) FILTER (WHERE i.indicator_type = 'domain'), '{}') AS domains,
                        (
                            SELECT r2.id::text
@@ -458,7 +457,22 @@ def list_complaints(
                 """,
                 (limit,),
             )
-            return cur.fetchall()
+            rows = [dict(r) for r in cur.fetchall()]
+            all_doms = [d for r in rows for d in (r.get("domains") or [])]
+            op_map = get_domain_operational_statuses(conn, all_doms)
+            for r in rows:
+                doms = [str(d).lower().removeprefix("www.") for d in (r.get("domains") or []) if d]
+                um = any(op_map.get(d, {}).get("under_monitoring") for d in doms)
+                pa = any(op_map.get(d, {}).get("previously_actioned") for d in doms)
+                ops = []
+                if um:
+                    ops.append("Under Monitoring")
+                if pa:
+                    ops.append("Previously Actioned")
+                r["under_monitoring"] = um
+                r["previously_actioned"] = pa
+                r["operational_statuses"] = ops
+            return rows
     finally:
         conn.close()
 
@@ -482,14 +496,29 @@ def list_indicators(
                 """,
                 (limit,),
             )
-            return cur.fetchall()
+            rows = [dict(r) for r in cur.fetchall()]
+            doms = [
+                r["normalized_value"]
+                for r in rows
+                if r.get("indicator_type") == "domain" and r.get("normalized_value") and not is_social_platform_domain(r["normalized_value"])
+            ]
+            op_map = get_domain_operational_statuses(conn, doms)
+            for r in rows:
+                if r.get("indicator_type") == "domain":
+                    key = str(r.get("normalized_value") or "").lower().removeprefix("www.")
+                    op = op_map.get(key, {})
+                    r["under_monitoring"] = bool(op.get("under_monitoring"))
+                    r["previously_actioned"] = bool(op.get("previously_actioned"))
+                    r["operational_statuses"] = list(op.get("operational_statuses") or [])
+                else:
+                    r["under_monitoring"] = False
+                    r["previously_actioned"] = False
+                    r["operational_statuses"] = []
+            return rows
     finally:
         conn.close()
 from backend.app.graph.transaction_intel import analyze_transaction_graph
 from backend.app.graph.fraud_ring import build_fraud_ring_graph
-from backend.app.agents.zone_b_client import collect_via_zone_b
-from backend.app.agents.correlator import check_typosquat
-from backend.app.scoring.risk_engine import evaluate_dual_risk
 
 @app.get("/api/graph/transactions")
 def get_transaction_graph(
@@ -511,8 +540,6 @@ def get_fraud_ring_graph(
         include_transactions=include_transactions,
     )
 
-from fastapi import UploadFile, File, HTTPException
-from typing import Optional
 from backend.app.ingestion.doc_parser import parse_complaint_document
 
 
@@ -525,9 +552,9 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
             where_clauses = [
                 "COALESCE(c.is_archived, FALSE) = FALSE",
                 "i.indicator_type = 'domain'",
-                "i.normalized_value NOT IN ('chat.whatsapp.com', 'fb.com')",
+                "LOWER(i.normalized_value) != ALL(%s)",
             ]
-            params = []
+            params = [sorted(SOCIAL_PLATFORM_DOMAINS)]
 
             if complaint_id:
                 where_clauses.append("c.ncrp_complaint_id = %s")
@@ -563,7 +590,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 ORDER BY i.normalized_value, i.first_seen DESC
             """
             cur.execute(query, tuple(params))
-            domains = cur.fetchall()
+            domains = [d for d in cur.fetchall() if not is_social_platform_domain(d["domain"])]
 
         for row in domains:
             dom = row["domain"]
@@ -803,17 +830,25 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     JOIN complaints c ON c.id = i.complaint_id
                     LEFT JOIN evidence_vault e ON e.id = r.evidence_id
                     WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                      AND LOWER(i.normalized_value) != ALL(%s)
                     ORDER BY i.normalized_value, e.captured_at DESC NULLS LAST, r.id DESC
                 ) latest
                 ORDER BY latest.website_risk_pct DESC
-            """)
-            return cur.fetchall()
+            """, (sorted(SOCIAL_PLATFORM_DOMAINS),))
+            rows = [dict(r) for r in cur.fetchall()]
+            op_map = get_domain_operational_statuses(conn, [r.get("domain") for r in rows if r.get("domain")])
+            for r in rows:
+                key = str(r.get("domain") or "").lower().removeprefix("www.")
+                op = op_map.get(key, {})
+                r["under_monitoring"] = bool(op.get("under_monitoring"))
+                r["previously_actioned"] = bool(op.get("previously_actioned"))
+                r["operational_statuses"] = list(op.get("operational_statuses") or [])
+                r["monitor_snapshot_count"] = int(op.get("monitor_snapshot_count") or 0)
+                r["latest_monitor_alert_type"] = op.get("latest_monitor_alert_type")
+                r["prior_action_count"] = int(op.get("prior_action_count") or 0)
+            return rows
     finally:
         conn.close()
-import os
-from typing import List, Optional
-from pydantic import BaseModel
-from fastapi.responses import FileResponse
 from backend.app.legal.doc_generator import (
     generate_section_79_notice,
     generate_section_63_bsa_certificate,
@@ -1556,6 +1591,20 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
             real_screenshots_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT receiver_account FROM transactions WHERE flagged_for_investigation = TRUE) m")
             flagged_accounts_cnt = cur.fetchone()["cnt"]
+            cur.execute("SELECT DISTINCT LOWER(domain) AS domain FROM domain_monitor_snapshots")
+            snap_domains = [r.get("domain") for r in (cur.fetchall() or []) if r.get("domain")]
+            cur.execute(
+                """
+                SELECT DISTINCT LOWER(i.normalized_value) AS domain
+                FROM risk_assessments r
+                JOIN indicators i ON i.id = r.indicator_id
+                WHERE i.indicator_type = 'domain'
+                """
+            )
+            assessed_domains = [r.get("domain") for r in (cur.fetchall() or []) if r.get("domain")]
+            op_all = get_domain_operational_statuses(conn, snap_domains + assessed_domains)
+            under_monitoring_cnt = sum(1 for v in op_all.values() if v.get("under_monitoring"))
+            previously_actioned_cnt = sum(1 for v in op_all.values() if v.get("previously_actioned"))
         return {
             "total_complaints": complaints_cnt,
             "extracted_indicators": extracted_indicators_cnt,
@@ -1567,6 +1616,8 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
             "officer_verified": verified_cnt,
             "pending_verification": pending_verification_cnt,
             "monitoring_alerts": monitoring_alerts_cnt,
+            "under_monitoring_domains": under_monitoring_cnt,
+            "previously_actioned_domains": previously_actioned_cnt,
             "hashed_screenshots": real_screenshots_cnt,
             "flagged_mule_accounts": flagged_accounts_cnt,
             "zone_a_status": "Online (Offline-First Core)",
@@ -1619,6 +1670,15 @@ def get_assessment_detail(
                 data["threat_intel"] = lookup_threat_intelligence(conn, data["domain"], indicator_type="domain")
             except Exception:
                 data["threat_intel"] = {"status": "Unknown", "matches": []}
+            norm_dom = str(data.get("domain") or "").lower().removeprefix("www.")
+            op = get_domain_operational_statuses(conn, [norm_dom]).get(norm_dom, {})
+            data["under_monitoring"] = bool(op.get("under_monitoring"))
+            data["previously_actioned"] = bool(op.get("previously_actioned"))
+            data["operational_statuses"] = list(op.get("operational_statuses") or [])
+            data["monitor_snapshot_count"] = int(op.get("monitor_snapshot_count") or 0)
+            data["latest_monitor_alert_type"] = op.get("latest_monitor_alert_type")
+            data["latest_monitor_checked_at"] = op.get("latest_monitor_checked_at")
+            data["prior_action_count"] = int(op.get("prior_action_count") or 0)
             linked_inds = []
             if data.get("complaint_uuid"):
                 cur.execute(

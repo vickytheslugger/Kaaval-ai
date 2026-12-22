@@ -141,6 +141,8 @@ body {
 .badge.REVIVAL, .badge.HTTP_STATUS_CHANGE { background: rgba(249,115,22,0.2); color: #fdba74; border-color: rgba(249,115,22,0.45); }
 .badge.CONTENT_DRIFT, .badge.TITLE_DRIFT, .badge.DNS_IP_CHANGE, .badge.SSL_CERT_CHANGE { background: rgba(234,179,8,0.2); color: #fde047; border-color: rgba(234,179,8,0.45); }
 .badge.STABLE, .badge.INTACT { background: rgba(34,197,94,0.16); color: #86efac; border-color: rgba(34,197,94,0.4); }
+.badge.UNDER_MONITORING { background: rgba(56,189,248,0.18); color: #7dd3fc; border-color: rgba(56,189,248,0.45); }
+.badge.PREVIOUSLY_ACTIONED { background: rgba(168,85,247,0.2); color: #d8b4fe; border-color: rgba(168,85,247,0.45); }
 
 .bars { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
 .bar-wrap { font-size: 11px; color: var(--muted); }

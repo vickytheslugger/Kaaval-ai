@@ -5,7 +5,9 @@ from urllib.parse import urlparse
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
 
+from backend.app.agents.platforms import is_social_platform_domain
 from backend.app.intelligence.threat_intel import lookup_threat_intelligence
+from backend.app.monitoring.domain_monitor import get_domain_operational_statuses
 
 PROTECTED_BRANDS = [
     "onlinesbi.sbi",
@@ -73,7 +75,7 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
     against PROTECTED_BRANDS and optional peer reported domains.
     """
     d = (domain or "").lower().strip().removeprefix("www.")
-    if not d:
+    if not d or is_social_platform_domain(d):
         return {"is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None}
 
     if any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS):
@@ -90,7 +92,11 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
     best_dist: Optional[int] = None
     tld_variant = False
 
-    targets = list(PROTECTED_BRANDS) + [c.lower().removeprefix("www.") for c in (candidate_domains or []) if c]
+    targets = list(PROTECTED_BRANDS) + [
+        c.lower().removeprefix("www.")
+        for c in (candidate_domains or [])
+        if c and not is_social_platform_domain(c)
+    ]
     for brand in targets:
         if d == brand:
             continue
@@ -245,6 +251,14 @@ def correlate_infrastructure_and_redirects(
     - TLD / typographical variations among reported domains
     """
     d_low = (domain or "").lower().strip().removeprefix("www.")
+    if is_social_platform_domain(d_low):
+        return {
+            "shared_ip_domains": [],
+            "shared_nameserver_domains": [],
+            "shared_ssl_domains": [],
+            "redirect_related_domains": [],
+            "domain_similarity": {"is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None},
+        }
     ips: List[str] = list(dict.fromkeys(
         [str(x).strip() for x in (dom_intel.get("dns_a") or []) if x]
         + ([str(dom_intel["ip"]).strip()] if dom_intel.get("ip") else [])
@@ -261,7 +275,7 @@ def correlate_infrastructure_and_redirects(
         if not u:
             continue
         h = (urlparse(u).hostname or "").lower().removeprefix("www.")
-        if h and h != d_low and "." in h:
+        if h and h != d_low and "." in h and not is_social_platform_domain(h):
             redirect_domains.add(h)
 
     shared_ip_domains: Set[str] = set()
@@ -291,7 +305,7 @@ def correlate_infrastructure_and_redirects(
 
     for r in rows:
         peer_dom = (r["domain"] or "").lower().removeprefix("www.")
-        if not peer_dom or peer_dom == d_low:
+        if not peer_dom or peer_dom == d_low or is_social_platform_domain(peer_dom):
             continue
         peer_domains.append(peer_dom)
         p_intel = r.get("domain_intel") or {}
@@ -330,6 +344,25 @@ def correlate_infrastructure_and_redirects(
 
 
 def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dict[str, Any]:
+    if indicator_type == "domain" and is_social_platform_domain(normalized_value):
+        return {
+            "correlation_status": "Platform Excluded",
+            "blacklist_status": "Not Applicable",
+            "blacklist_meta": None,
+            "threat_matches": [],
+            "requires_corroboration": False,
+            "prior_hits": 0,
+            "related_complaints": [],
+            "similar_urls": [],
+            "lookalike": {
+                "is_lookalike": False,
+                "matched_brand": None,
+                "similarity": 0.0,
+                "match_type": None,
+                "tld_variant": False,
+                "edit_distance": None,
+            },
+        }
     threat = lookup_threat_intelligence(conn, normalized_value, indicator_type=indicator_type)
 
     with conn.cursor() as cur:
@@ -386,6 +419,15 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
         "is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None
     }
 
+    op_state: Dict[str, Any] = {}
+    if indicator_type == "domain" and not threat.get("is_whitelisted"):
+        norm_key = normalized_value.strip().lower().removeprefix("www.")
+        op_state = get_domain_operational_statuses(conn, [norm_key]).get(norm_key, {})
+        if op_state.get("previously_actioned") and correlation_status in ("New", "Previously Reported"):
+            correlation_status = "Previously Actioned"
+        elif op_state.get("under_monitoring") and correlation_status == "New":
+            correlation_status = "Under Monitoring"
+
     return {
         "correlation_status": correlation_status,
         "blacklist_status": blacklist_status,
@@ -396,4 +438,7 @@ def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dic
         "related_complaints": related_complaints,
         "similar_urls": similar_urls,
         "lookalike": lookalike_info,
+        "under_monitoring": bool(op_state.get("under_monitoring")),
+        "previously_actioned": bool(op_state.get("previously_actioned")),
+        "operational_statuses": list(op_state.get("operational_statuses") or []),
     }
