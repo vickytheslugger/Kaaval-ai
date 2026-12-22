@@ -7,7 +7,6 @@ from unittest.mock import patch
 from backend.app.agents.extractor import extract_indicators, regex_extract
 from backend.app.agents.zone_b_client import _derive_payment_signals
 from backend.app.scoring.payment_intel import (
-    analyze_qr_codes,
     classify_qr_payload,
     decode_and_classify_qr_image,
     extract_payment_intelligence,

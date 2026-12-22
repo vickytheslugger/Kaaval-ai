@@ -1,6 +1,6 @@
 import re
 from urllib.parse import urlparse
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from backend.app.agents.local_ai import LLMExtractionSchema, extract_with_local_ollama
 from backend.app.agents.platforms import extract_social_profile_from_url, is_social_platform_domain

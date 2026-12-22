@@ -21,11 +21,9 @@ from backend.app.auth import (
     issue_access_token,
     list_public_roles,
     require_permissions,
-    require_roles,
     revoke_token,
     validate_security_configuration,
 )
-from backend.app.cache.redis_client import get_redis_status
 from backend.app.db.connection import get_db_conn
 from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators
@@ -51,7 +49,6 @@ from backend.app.monitoring.domain_monitor import (
     update_monitoring_config,
 )
 from backend.app.security import (
-    BASE_DIR,
     DATASETS_DIR,
     EVIDENCE_DIR,
     LEGAL_DIR,
@@ -522,9 +519,6 @@ def list_indicators(
         conn.close()
 from backend.app.graph.transaction_intel import analyze_transaction_graph
 from backend.app.graph.fraud_ring import build_fraud_ring_graph
-from backend.app.agents.zone_b_client import collect_via_zone_b
-from backend.app.agents.correlator import check_typosquat
-from backend.app.scoring.risk_engine import evaluate_dual_risk
 
 @app.get("/api/graph/transactions")
 def get_transaction_graph(
@@ -546,8 +540,6 @@ def get_fraud_ring_graph(
         include_transactions=include_transactions,
     )
 
-from fastapi import UploadFile, File, HTTPException
-from typing import Any, List, Optional
 from backend.app.ingestion.doc_parser import parse_complaint_document
 
 
@@ -857,10 +849,6 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
             return rows
     finally:
         conn.close()
-import os
-from typing import List, Optional
-from pydantic import BaseModel
-from fastapi.responses import FileResponse
 from backend.app.legal.doc_generator import (
     generate_section_79_notice,
     generate_section_63_bsa_certificate,
