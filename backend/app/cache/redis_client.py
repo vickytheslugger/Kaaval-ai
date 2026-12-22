@@ -2,13 +2,14 @@ import json
 import hashlib
 import logging
 import os
+from pathlib import Path
 import uuid
 from typing import Any, Dict, Optional
 
 import redis
 from dotenv import load_dotenv
 
-load_dotenv(encoding="utf-8-sig")
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", encoding="utf-8-sig")
 
 logger = logging.getLogger("kaaval.redis")
 

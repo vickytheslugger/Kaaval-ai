@@ -4,8 +4,12 @@ from datetime import datetime, timezone
 import io
 import json
 import os
+from pathlib import Path
 from typing import Any, List, Optional
 import uuid
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", encoding="utf-8-sig")
 import pandas as pd
 import yaml
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
@@ -1679,6 +1683,12 @@ def get_assessment_detail(
             data["latest_monitor_alert_type"] = op.get("latest_monitor_alert_type")
             data["latest_monitor_checked_at"] = op.get("latest_monitor_checked_at")
             data["prior_action_count"] = int(op.get("prior_action_count") or 0)
+            trace_rows = data.get("agent_trace") if isinstance(data.get("agent_trace"), list) else []
+            last_details = (trace_rows[-1].get("details") or {}) if trace_rows else {}
+            if not data.get("decision_log"):
+                data["decision_log"] = last_details.get("decision_log") or []
+            data["related_domain_investigations"] = last_details.get("related_domain_investigations") or []
+            data["deep_payment_analysis"] = last_details.get("deep_payment_analysis") or {}
             linked_inds = []
             if data.get("complaint_uuid"):
                 cur.execute(
