@@ -573,19 +573,33 @@ export function CaseDetailPanel({
                       Related Suspect Domains Investigated (Depth-Limited: {relatedDomains.length})
                     </strong>
                     <div className="qr-grid" style={{ marginTop: 6 }}>
-                      {relatedDomains.map((rd, idx) => (
-                        <div key={`${rd.domain}-${idx}`} className="qr-card">
-                          <div className="row">
-                            <strong>{rd.domain}</strong>
-                            <span className={`badge ${rd.ssrf_blocked ? "FAILED_ACCESS" : rd.risk_level || "pending"}`}>
-                              {rd.ssrf_blocked ? "SSRF Blocked" : `${rd.risk_level || "Low"} (${rd.website_risk_pct ?? 0}%/${rd.payment_risk_pct ?? 0}%)`}
-                            </span>
+                      {relatedDomains.map((rd, idx) => {
+                        const captureFailed = Boolean(
+                          rd.ssrf_blocked
+                          || !rd.site_online
+                          || rd.risk_level === "Not assessed - capture failed"
+                          || rd.website_risk_pct == null
+                          || rd.payment_risk_pct == null
+                        );
+                        const badgeClass = captureFailed ? "FAILED_ACCESS" : (rd.risk_level || "pending");
+                        const badgeText = rd.ssrf_blocked
+                          ? "Not assessed - capture failed (SSRF Blocked)"
+                          : captureFailed
+                          ? "Not assessed - capture failed"
+                          : `${rd.risk_level || "Low"} (${rd.website_risk_pct}%/${rd.payment_risk_pct}%)`;
+                        return (
+                          <div key={`${rd.domain}-${idx}`} className="qr-card">
+                            <div className="row">
+                              <strong>{rd.domain}</strong>
+                              <span className={`badge ${badgeClass}`}>{badgeText}</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
+                              Source: {rd.source} • Depth: {rd.depth}/{rd.max_depth ?? 2} • HTTP: {rd.http_status ?? "Offline"}
+                              {rd.capture_failure_reason ? ` • ${rd.capture_failure_reason}` : ""}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
-                            Source: {rd.source} • Depth: {rd.depth}/{rd.max_depth ?? 2} • HTTP: {rd.http_status ?? "Offline"}
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
