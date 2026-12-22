@@ -11,10 +11,12 @@ from backend.app.agents.workflow import (
     MAX_EVIDENCE_RETRIES,
     MAX_RELATED_DOMAIN_DEPTH,
     MAX_RELATED_DOMAINS_TOTAL,
+    gather_more_evidence_node,
     investigation_graph,
     run_agentic_investigation,
 )
 from backend.app.auth import get_current_user
+from backend.app.evidence.vault import verify_evidence_vault_integrity
 from backend.app.scoring.risk_engine import classify_fraud_type
 
 
@@ -411,6 +413,319 @@ class TestPhase2AgenticLangGraphWorkflow(unittest.TestCase):
         self.assertEqual(ft_on, "Phishing website")
         self.assertEqual(wt_on, "Phishing website")
         self.assertAlmostEqual(conf_on, 0.91)
+
+    def test_06_related_domain_captures_saved_to_vault_including_failures_and_hash_chain_intact(self) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        class VaultChainDB:
+            def __init__(self):
+                self.indicators = {
+                    "ind-parent": {
+                        "id": "ind-parent",
+                        "complaint_id": "comp-parent-1",
+                        "indicator_type": "domain",
+                        "normalized_value": "hop0-parent.top",
+                    }
+                }
+                self.complaints = {"comp-parent-1": "NCRP-CHAIN-01"}
+                self.evidence_rows = []
+                self.assessments = {}
+
+        class VaultChainCursor:
+            def __init__(self, db):
+                self.db = db
+                self._one = None
+                self._all = []
+
+            def execute(self, sql, params=None):
+                s = " ".join(str(sql).split())
+                params = params or ()
+                self._one = None
+                self._all = []
+
+                if "SELECT c.ncrp_complaint_id FROM indicators i JOIN complaints c" in s:
+                    ind = self.db.indicators.get(str(params[0]))
+                    cid = self.db.complaints.get(ind["complaint_id"]) if ind else None
+                    self._one = {"ncrp_complaint_id": cid} if cid else None
+                elif "SELECT id FROM indicators WHERE complaint_id = %s AND indicator_type = 'domain'" in s:
+                    comp_id, dom = str(params[0]), str(params[1]).lower()
+                    hit = next(
+                        (v for v in self.db.indicators.values() if v["complaint_id"] == comp_id and v["normalized_value"].lower() == dom),
+                        None,
+                    )
+                    self._one = {"id": hit["id"]} if hit else None
+                elif s.startswith("INSERT INTO indicators"):
+                    comp_id, raw_val, norm_val = str(params[0]), str(params[1]), str(params[2]).lower()
+                    existing = next(
+                        (v for v in self.db.indicators.values() if v["complaint_id"] == comp_id and v["normalized_value"].lower() == norm_val),
+                        None,
+                    )
+                    if existing:
+                        self._one = {"id": existing["id"]}
+                    else:
+                        new_id = f"ind-rel-{len(self.db.indicators)}"
+                        self.db.indicators[new_id] = {
+                            "id": new_id,
+                            "complaint_id": comp_id,
+                            "indicator_type": "domain",
+                            "raw_value": raw_val,
+                            "normalized_value": norm_val,
+                        }
+                        self._one = {"id": new_id}
+                elif "SELECT record_hash FROM evidence_vault ORDER BY captured_at DESC" in s:
+                    if self.db.evidence_rows:
+                        last = sorted(self.db.evidence_rows, key=lambda r: (r["captured_at"], r["id"]), reverse=True)[0]
+                        self._one = {"record_hash": last["record_hash"]}
+                elif "FROM evidence_vault e JOIN indicators i" in s and "WHERE i.indicator_type = 'domain'" in s:
+                    self._all = []
+                elif s.startswith("INSERT INTO evidence_vault"):
+                    ev_id = f"ev-chain-{len(self.db.evidence_rows) + 1}"
+                    row = {
+                        "id": ev_id,
+                        "indicator_id": str(params[0]),
+                        "original_url": params[1],
+                        "final_url": params[2],
+                        "http_status": params[3],
+                        "redirect_chain": json.loads(params[4]),
+                        "capture_failure_reason": params[5],
+                        "page_title": params[6],
+                        "visible_text": params[7],
+                        "detected_elements": json.loads(params[8]),
+                        "domain_intel": json.loads(params[9]),
+                        "evidence_source": params[10],
+                        "complaint_reference": params[11],
+                        "payment_findings": json.loads(params[12]),
+                        "manifest": json.loads(params[13]),
+                        "manifest_sha256": params[14],
+                        "screenshot_path": params[15],
+                        "screenshot_sha256": params[16],
+                        "html_path": params[17],
+                        "html_sha256": params[18],
+                        "prev_record_hash": params[19],
+                        "record_hash": params[20],
+                        "captured_at": params[21],
+                    }
+                    self.db.evidence_rows.append(row)
+                    self._one = {"id": ev_id}
+                elif "FROM evidence_vault ORDER BY captured_at ASC, id ASC" in s:
+                    self._all = sorted(self.db.evidence_rows, key=lambda r: (r["captured_at"], r["id"]))
+                elif s.startswith("INSERT INTO risk_assessments"):
+                    aid = f"ra-chain-{len(self.db.assessments) + 1}"
+                    self.db.assessments[aid] = {"id": aid}
+                    self._one = {"id": aid}
+                elif "INSERT INTO domain_monitor_snapshots" in s:
+                    self._one = {"id": "snap-1"}
+                elif "SELECT COUNT(DISTINCT" in s:
+                    self._one = {"cnt": 0, "linked_complaints": 0}
+                elif "SELECT EXISTS" in s:
+                    self._one = {"has_prior_action": False, "has_td": False}
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return self._all
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class VaultChainConn:
+            def __init__(self, db):
+                self.db = db
+
+            def cursor(self):
+                return VaultChainCursor(self.db)
+
+            def commit(self):
+                pass
+
+            def close(self):
+                pass
+
+        db = VaultChainDB()
+        conn = VaultChainConn(db)
+
+        def fake_zone_b(domain, original_url, mobile_emulation=False, force_rescan=False):
+            if domain == "hop0-parent.top":
+                return {
+                    "site_online": True,
+                    "original_url": original_url,
+                    "final_url": "https://hop1-live.xyz/pay",
+                    "http_status": 200,
+                    "redirect_chain": [original_url, "https://hop1-live.xyz/pay"],
+                    "capture_failure_reason": None,
+                    "page_title": "SBI KYC Fee",
+                    "visible_text": "Update SBI KYC and pay Rs 50 via upi://pay?pa=scam@okaxis",
+                    "detected_elements": {"login_form": True, "payment_page": True, "suspicious_claims": True},
+                    "decoded_qr_payloads": [],
+                    "domain_intel": {"domain_age_days": 4},
+                    "captured_at": "2026-12-22T08:00:01+00:00",
+                }
+            if domain == "hop1-live.xyz":
+                return {
+                    "site_online": True,
+                    "original_url": original_url,
+                    "final_url": "https://hop2-failed.site/offline",
+                    "http_status": 200,
+                    "redirect_chain": [original_url, "https://hop2-failed.site/offline"],
+                    "capture_failure_reason": None,
+                    "page_title": "Gateway Relay",
+                    "visible_text": "Redirecting to collector mirror",
+                    "detected_elements": {"payment_page": True},
+                    "decoded_qr_payloads": [],
+                    "domain_intel": {"domain_age_days": 2},
+                    "captured_at": "2026-12-22T08:00:02+00:00",
+                }
+            if domain == "hop2-failed.site":
+                # Failed capture for related domain MUST still be vaulted into evidence_vault
+                return {
+                    "site_online": False,
+                    "original_url": original_url,
+                    "final_url": None,
+                    "http_status": None,
+                    "redirect_chain": [original_url],
+                    "capture_failure_reason": "Timeout",
+                    "page_title": None,
+                    "visible_text": "",
+                    "detected_elements": {},
+                    "decoded_qr_payloads": [],
+                    "domain_intel": {},
+                    "captured_at": "2026-12-22T08:00:03+00:00",
+                }
+            return {
+                "site_online": False,
+                "original_url": original_url,
+                "http_status": None,
+                "redirect_chain": [original_url],
+                "capture_failure_reason": "Page unavailable",
+                "captured_at": now_iso,
+            }
+
+        with patch("backend.app.agents.workflow.fetch_zone_b_raw", side_effect=fake_zone_b):
+            assessment = run_agentic_investigation(
+                conn=conn,
+                indicator_id="ind-parent",
+                complaint_id="comp-parent-1",
+                ncrp_complaint_id="NCRP-CHAIN-01",
+                domain="hop0-parent.top",
+                original_url="https://hop0-parent.top/kyc",
+                narrative="SBI KYC update fraud on https://hop0-parent.top/kyc",
+                correlation_status="New",
+                blacklist_status="Not Found",
+                use_llm=False,
+                force_rescan=True,
+            )
+
+        # Primary + live related domain + failed related domain = 3 hash-chained vault records
+        self.assertEqual(len(db.evidence_rows), 3)
+        self.assertEqual(db.evidence_rows[0]["complaint_reference"], "NCRP-CHAIN-01")
+        self.assertEqual(db.evidence_rows[1]["complaint_reference"], "NCRP-CHAIN-01")
+        self.assertEqual(db.evidence_rows[2]["complaint_reference"], "NCRP-CHAIN-01")
+        self.assertEqual(db.evidence_rows[2]["capture_failure_reason"], "Timeout")
+
+        # Related domains have distinct indicator rows linked to the parent complaint
+        rel_ind_domains = {v["normalized_value"]: v["complaint_id"] for v in db.indicators.values()}
+        self.assertEqual(rel_ind_domains.get("hop1-live.xyz"), "comp-parent-1")
+        self.assertEqual(rel_ind_domains.get("hop2-failed.site"), "comp-parent-1")
+
+        # Evidence vault hash chain & manifests verify cleanly
+        verify = verify_evidence_vault_integrity(conn)
+        self.assertEqual(verify["chain_integrity"], "INTACT")
+        self.assertFalse(verify["tamper_detected"])
+        self.assertEqual(verify["total_vault_records"], 3)
+        self.assertEqual(verify["manifest_verified_records"], 3)
+        self.assertEqual(verify["failed_access_records_preserved"], 1)
+        self.assertEqual(len(assessment["related_domain_investigations"]), 2)
+        self.assertIsNotNone(assessment["related_domain_investigations"][1]["evidence_id"])
+        self.assertIsNotNone(assessment["related_domain_investigations"][1]["record_hash"])
+
+    def test_07_gather_more_evidence_raises_confidence_only_on_new_classifier_or_risk_signals(self) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn = _AgenticFakeConn()
+
+        # Case A: Retry adds >400 chars of long generic prose but NO new risk/classifier signals -> confidence stays unchanged & logged
+        base_state_no_new = {
+            "conn": conn,
+            "indicator_id": "ind-gme-1",
+            "complaint_id": "comp-gme-1",
+            "ncrp_complaint_id": "NCRP-GME-A",
+            "domain": "opaque-page.example",
+            "original_url": "https://opaque-page.example/portal",
+            "narrative": "Check link https://opaque-page.example/portal",
+            "correlation_status": "New",
+            "blacklist_status": "Not Found",
+            "use_llm": False,
+            "triage": {"preliminary_confidence": 0.55, "ai_uncertainty": "high"},
+            "confidence_score": 0.55,
+            "ai_uncertainty": "high",
+            "evidence_gather_attempts": 0,
+            "loop_iterations": 0,
+            "zone_b": {
+                "site_online": True,
+                "original_url": "https://opaque-page.example/portal",
+                "final_url": "https://opaque-page.example/portal",
+                "http_status": 200,
+                "page_title": "Home",
+                "visible_text": "Welcome",
+                "detected_elements": {},
+                "decoded_qr_payloads": [],
+                "domain_intel": {},
+                "captured_at": now_iso,
+            },
+            "agent_trace": [
+                {"step": 1, "agent": "TriageAgent", "decision": "pre", "sub_actions": []},
+                {"step": 2, "agent": "SandboxInvestigatorAgent", "decision": "init", "sub_actions": []},
+            ],
+            "decision_log": [],
+        }
+
+        long_fluff_zb = {
+            "site_online": True,
+            "original_url": "https://opaque-page.example/portal",
+            "final_url": "https://opaque-page.example/portal",
+            "http_status": 200,
+            "page_title": "Home",
+            "visible_text": "General company information and help center articles. " * 15,
+            "detected_elements": {},
+            "decoded_qr_payloads": [],
+            "domain_intel": {},
+            "captured_at": now_iso,
+        }
+        with patch("backend.app.agents.workflow.fetch_zone_b_raw", return_value=long_fluff_zb):
+            out_a = gather_more_evidence_node(base_state_no_new)
+
+        self.assertEqual(out_a["confidence_score"], 0.55)
+        self.assertEqual(out_a["ai_uncertainty"], "high")
+        dec_a = out_a["decision_log"][-1]
+        self.assertFalse(dec_a["details"]["new_evidence_found"])
+        self.assertFalse(dec_a["details"]["confidence_changed"])
+        self.assertIn("unchanged", dec_a["reason"].lower())
+
+        # Case B: Retry reveals real new classifier & risk evidence (even concise text) -> confidence rises from classifier/risk signals
+        rich_evidence_zb = {
+            "site_online": True,
+            "original_url": "https://opaque-page.example/portal",
+            "final_url": "https://opaque-page.example/sbi-kyc",
+            "http_status": 200,
+            "page_title": "SBI KYC Urgent Update",
+            "visible_text": "Update SBI KYC and pay Rs 50 via upi://pay?pa=scam@okaxis",
+            "detected_elements": {"login_form": True, "payment_page": True, "suspicious_claims": True},
+            "decoded_qr_payloads": ["upi://pay?pa=scam@okaxis"],
+            "domain_intel": {"domain_age_days": 3},
+            "captured_at": now_iso,
+        }
+        with patch("backend.app.agents.workflow.fetch_zone_b_raw", return_value=rich_evidence_zb):
+            out_b = gather_more_evidence_node(base_state_no_new)
+
+        self.assertGreater(out_b["confidence_score"], 0.85)
+        self.assertEqual(out_b["ai_uncertainty"], "low")
+        dec_b = out_b["decision_log"][-1]
+        self.assertTrue(dec_b["details"]["new_evidence_found"])
+        self.assertTrue(dec_b["details"]["confidence_changed"])
+        self.assertIn("classifier verdict", dec_b["reason"].lower())
 
 
 if __name__ == "__main__":

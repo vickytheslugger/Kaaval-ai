@@ -494,8 +494,99 @@ def route_after_sandbox(state: InvestigationState) -> str:
     return "correlate"
 
 
+def _ensure_related_domain_indicator(
+    conn,
+    complaint_id: Optional[str],
+    fallback_indicator_id: str,
+    rel_url: str,
+    rel_dom: str,
+) -> str:
+    """Resolve or insert an indicators row for a discovered related domain under the parent complaint."""
+    if not complaint_id or not rel_dom:
+        return fallback_indicator_id
+    norm_dom = _norm_host(rel_dom)
+    if not norm_dom:
+        return fallback_indicator_id
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM indicators
+                WHERE complaint_id = %s
+                  AND indicator_type = 'domain'
+                  AND LOWER(normalized_value) = LOWER(%s)
+                LIMIT 1
+                """,
+                (complaint_id, norm_dom),
+            )
+            existing = cur.fetchone()
+            if existing and isinstance(existing, dict) and existing.get("id"):
+                return str(existing["id"])
+            cur.execute(
+                """
+                INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
+                VALUES (%s, 'domain', %s, %s, 'Correlated')
+                ON CONFLICT (complaint_id, indicator_type, normalized_value)
+                DO UPDATE SET last_seen = NOW()
+                RETURNING id
+                """,
+                (complaint_id, rel_url or norm_dom, norm_dom),
+            )
+            inserted = cur.fetchone()
+            if inserted and isinstance(inserted, dict) and inserted.get("id"):
+                return str(inserted["id"])
+    except Exception as exc:
+        logger.debug("Fallback to parent indicator_id for related domain %s: %s", norm_dom, exc)
+    return fallback_indicator_id
+
+
+def _detect_new_probe_evidence(prev_zb: Dict[str, Any], probe_zb: Dict[str, Any]) -> tuple[bool, List[str]]:
+    """Return True with signal names only when a supplemental retry uncovers concrete new evidence."""
+    signals: List[str] = []
+    if bool(probe_zb.get("site_online")) and not bool(prev_zb.get("site_online")):
+        signals.append("site_now_online")
+    prev_status = prev_zb.get("http_status")
+    probe_status = probe_zb.get("http_status")
+    if probe_status == 200 and prev_status in (403, 404, 406, 429, 500, 502, 503, None):
+        signals.append(f"http_recovered_{prev_status}_to_200")
+
+    prev_elems = prev_zb.get("detected_elements") or {}
+    probe_elems = probe_zb.get("detected_elements") or {}
+    for flag_key in ("login_form", "payment_page", "suspicious_claims", "upi_qr"):
+        if bool(probe_elems.get(flag_key)) and not bool(prev_elems.get(flag_key)):
+            signals.append(f"new_dom_{flag_key}")
+
+    for list_key in ("upi_ids", "bank_accounts", "ifsc_codes", "crypto_wallets", "payment_links", "qr_images"):
+        prev_vals = {str(x).lower() for x in (prev_elems.get(list_key) or [])}
+        new_vals = [x for x in (probe_elems.get(list_key) or []) if str(x).lower() not in prev_vals]
+        if new_vals:
+            signals.append(f"new_{list_key}({len(new_vals)})")
+
+    prev_qrs = {str(x) for x in (prev_zb.get("decoded_qr_payloads") or prev_elems.get("decoded_qr_payloads") or [])}
+    probe_qrs = probe_zb.get("decoded_qr_payloads") or probe_elems.get("decoded_qr_payloads") or []
+    if any(str(x) not in prev_qrs for x in probe_qrs):
+        signals.append("new_decoded_qr")
+
+    prev_intel = prev_zb.get("domain_intel") or {}
+    probe_intel = probe_zb.get("domain_intel") or {}
+    for intel_key in ("ip", "ssl_issuer", "domain_age_days", "registrar"):
+        if probe_intel.get(intel_key) is not None and prev_intel.get(intel_key) is None:
+            signals.append(f"new_intel_{intel_key}")
+
+    if probe_zb.get("page_title") and not prev_zb.get("page_title") and bool(probe_zb.get("site_online")):
+        signals.append("new_page_title")
+    if probe_zb.get("final_url") and probe_zb.get("final_url") != prev_zb.get("final_url") and bool(probe_zb.get("site_online")):
+        signals.append("new_final_url")
+
+    return bool(signals), signals
+
+
 def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
-    """Conditional Node: Gathers supplemental evidence on low confidence / thin capture, capped by MAX_EVIDENCE_RETRIES."""
+    """Conditional Node: Gathers supplemental evidence on low confidence / thin capture, capped by MAX_EVIDENCE_RETRIES.
+
+    Only raises confidence when the retry uncovers concrete new evidence, based on classifier/risk signals
+    (never on raw text length). When nothing new is found, leaves confidence unchanged and logs that fact.
+    """
     conn = state["conn"]
     domain = state["domain"]
     original_url = state["original_url"]
@@ -508,8 +599,9 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
     low_conf, low_reasons, prev_conf = _assess_low_confidence(state)
 
     probe_notes: List[str] = []
+    new_evidence_found = False
+    new_signals: List[str] = []
     best_zb = zb
-    best_text_len = len((zb.get("visible_text") or "").strip())
 
     if not zb.get("ssrf_blocked"):
         # Pass 1 tries mobile viewport (if not already mobile), Pass 2 probes root URL fallback or deep path
@@ -520,38 +612,92 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
             probe_url = f"{parsed.scheme or 'https'}://{parsed.netloc or domain}/"
 
         probe_zb = fetch_zone_b_raw(domain, probe_url, mobile_emulation=try_mobile, force_rescan=True)
-        probe_len = len((probe_zb.get("visible_text") or "").strip())
-        probe_elems = probe_zb.get("detected_elements") or {}
+        new_evidence_found, new_signals = _detect_new_probe_evidence(zb, probe_zb)
         if probe_zb.get("ssrf_blocked"):
             probe_notes.append(f"Probe to {probe_url} blocked cleanly by Zone B SSRF guard")
-        elif (
-            (probe_zb.get("site_online") and not zb.get("site_online"))
-            or (probe_len > best_text_len + 25)
-            or (bool(probe_elems.get("payment_page")) and not (zb.get("detected_elements") or {}).get("payment_page"))
-        ):
-            best_zb = save_zone_b_evidence(conn, indicator_id, domain, probe_url, probe_zb)
-            best_text_len = probe_len
+            new_evidence_found = False
+            new_signals = []
+        elif new_evidence_found:
+            best_zb = save_zone_b_evidence(
+                conn,
+                indicator_id,
+                domain,
+                probe_url,
+                probe_zb,
+                complaint_reference=state.get("ncrp_complaint_id"),
+            )
             probe_notes.append(
-                f"Supplemental capture recovered richer evidence (HTTP {best_zb.get('http_status')}, {probe_len} chars, mobile={try_mobile})"
+                f"Supplemental capture found new evidence ({', '.join(new_signals)}) at {probe_url} (HTTP {best_zb.get('http_status')}, mobile={try_mobile})"
             )
         else:
             probe_notes.append(
-                f"Supplemental probe checked {probe_url} (mobile={try_mobile}); HTTP={probe_zb.get('http_status')}, chars={probe_len}"
+                f"Supplemental probe checked {probe_url} (mobile={try_mobile}); HTTP={probe_zb.get('http_status')}, no new evidence found"
             )
+    else:
+        probe_notes.append("Skipped supplemental probe because target is SSRF-blocked")
 
     has_pay, pay_reasons = _has_payment_page_signals(best_zb, state.get("narrative") or "")
-    elems = best_zb.get("detected_elements") or {}
     new_conf = prev_conf
-    if best_zb.get("site_online") and (best_text_len >= 120 or elems.get("login_form") or has_pay):
-        new_conf = max(prev_conf, 0.80)
-    elif best_zb.get("domain_intel", {}).get("domain_age_days") is not None:
-        new_conf = max(prev_conf, 0.72)
+    new_uncertainty = str(state.get("ai_uncertainty") or "medium")
+
+    if new_evidence_found:
+        best_elems = best_zb.get("detected_elements") or {}
+        best_intel = best_zb.get("domain_intel") or {}
+        age = best_intel.get("domain_age_days")
+        risk_eval = evaluate_dual_risk_in_memory(
+            domain=domain,
+            narrative=state.get("narrative") or "",
+            correlation_status=state.get("correlation_status") or "New",
+            blacklist_status=state.get("blacklist_status") or "Not Found",
+            is_lookalike=bool(check_typosquat(domain).get("is_lookalike")),
+            zone_b=best_zb,
+            use_llm=bool(state.get("use_llm", True)),
+        )
+        cls_meta = classify_fraud_type_with_metadata(
+            domain=domain,
+            narrative=state.get("narrative") or "",
+            page_title=best_zb.get("page_title") or "",
+            visible_text=best_zb.get("visible_text") or "",
+            is_benign=(state.get("correlation_status") == "Whitelisted or Benign"),
+            is_established_clean=(is_trusted_official_domain(domain) or (age is not None and age >= 1095)),
+            website_risk_pct=float(risk_eval.get("website_risk_pct", 0.0)),
+            payment_risk_pct=float(risk_eval.get("payment_risk_pct", 0.0)),
+            is_lookalike=bool(check_typosquat(domain).get("is_lookalike")),
+            blacklist_status=state.get("blacklist_status") or "Not Found",
+            has_corroborating_evidence=bool(
+                risk_eval.get("triggered_rules_count", 0) > 0
+                or best_elems.get("login_form")
+                or best_elems.get("suspicious_claims")
+                or has_pay
+            ),
+            use_llm=bool(state.get("use_llm", True)),
+        )
+        cls_conf = float(cls_meta.get("confidence", prev_conf))
+        cls_unc = str(cls_meta.get("ai_uncertainty") or new_uncertainty)
+        has_risk_signal = bool(
+            risk_eval.get("triggered_rules_count", 0) > 0
+            or best_elems.get("login_form")
+            or best_elems.get("suspicious_claims")
+            or has_pay
+        )
+        if cls_conf > prev_conf and (cls_unc != "high" or has_risk_signal):
+            new_conf = cls_conf
+            new_uncertainty = cls_unc
+            probe_notes.append(
+                f"Confidence raised from {prev_conf:.2f} to {new_conf:.2f} by classifier verdict '{cls_meta.get('fraud_type')}' and risk signals (rules_triggered={risk_eval.get('triggered_rules_count', 0)}, web={risk_eval.get('website_risk_pct', 0)}%, pay={risk_eval.get('payment_risk_pct', 0)}%)"
+            )
+        else:
+            probe_notes.append(
+                f"New capture did not strengthen classifier or risk signals (cls_conf={cls_conf:.2f}, rules_triggered={risk_eval.get('triggered_rules_count', 0)}); confidence kept unchanged at {prev_conf:.2f}"
+            )
+    else:
+        probe_notes.append(f"Nothing new found; confidence kept unchanged at {prev_conf:.2f}")
 
     reason_txt = (
         f"Low confidence triggered supplemental evidence gather (attempt {attempts}/{MAX_EVIDENCE_RETRIES}: "
         + (", ".join(low_reasons) if low_reasons else "uncertain capture")
         + "). "
-        + ("; ".join(probe_notes) if probe_notes else "No additional capture improvements.")
+        + "; ".join(probe_notes)
     )
 
     dlog = _append_decision(
@@ -564,7 +710,14 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
         triggered=True,
         attempt=attempts,
         cap_limit=MAX_EVIDENCE_RETRIES,
-        details={"prev_confidence": prev_conf, "new_confidence": new_conf, "notes": probe_notes},
+        details={
+            "prev_confidence": prev_conf,
+            "new_confidence": new_conf,
+            "new_evidence_found": new_evidence_found,
+            "new_evidence_signals": new_signals,
+            "confidence_changed": new_conf != prev_conf,
+            "notes": probe_notes,
+        },
     )
 
     # Record into active stage trace while keeping 4 primary stages intact
@@ -576,6 +729,8 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
             "attempt": attempts,
             "cap_limit": MAX_EVIDENCE_RETRIES,
             "reason": reason_txt,
+            "new_evidence_found": new_evidence_found,
+            "prev_confidence": prev_conf,
             "new_confidence": new_conf,
         })
         trace[target_idx]["sub_actions"] = subs
@@ -585,7 +740,7 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
         "zone_b": best_zb,
         "payment_page_detected": has_pay,
         "confidence_score": new_conf,
-        "ai_uncertainty": "low" if new_conf >= 0.80 else state.get("ai_uncertainty", "medium"),
+        "ai_uncertainty": new_uncertainty,
         "evidence_gather_attempts": attempts,
         "loop_iterations": loops,
         "agent_trace": trace,
@@ -840,6 +995,22 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
     rel_source = next_cand.get("source", "correlation")
 
     rel_zb = fetch_zone_b_raw(rel_dom, rel_url, mobile_emulation=False, force_rescan=False)
+    rel_indicator_id = _ensure_related_domain_indicator(
+        conn=state["conn"],
+        complaint_id=state.get("complaint_id"),
+        fallback_indicator_id=state["indicator_id"],
+        rel_url=rel_url,
+        rel_dom=rel_dom,
+    )
+    persisted_rel = save_zone_b_evidence(
+        conn=state["conn"],
+        indicator_id=rel_indicator_id,
+        domain=rel_dom,
+        original_url=rel_url,
+        zb=rel_zb,
+        complaint_reference=state.get("ncrp_complaint_id"),
+        evidence_source="sandboxed_playwright_related_domain",
+    )
     rel_typosquat = check_typosquat(rel_dom)
     rel_risk = evaluate_dual_risk_in_memory(
         domain=rel_dom,
@@ -847,7 +1018,7 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
         correlation_status="Correlated",
         blacklist_status="Not Found",
         is_lookalike=bool(rel_typosquat.get("is_lookalike")),
-        zone_b=rel_zb,
+        zone_b=persisted_rel,
         use_llm=bool(state.get("use_llm", True)),
     )
 
@@ -857,21 +1028,25 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
         "source": rel_source,
         "depth": rel_depth,
         "max_depth": MAX_RELATED_DOMAIN_DEPTH,
-        "site_online": bool(rel_zb.get("site_online")),
-        "http_status": rel_zb.get("http_status"),
+        "indicator_id": rel_indicator_id,
+        "evidence_id": persisted_rel.get("evidence_id"),
+        "record_hash": persisted_rel.get("record_hash"),
+        "manifest_sha256": persisted_rel.get("manifest_sha256"),
+        "site_online": bool(persisted_rel.get("site_online")),
+        "http_status": persisted_rel.get("http_status"),
         "ssrf_blocked": bool(rel_zb.get("ssrf_blocked")),
-        "capture_failure_reason": rel_zb.get("capture_failure_reason"),
+        "capture_failure_reason": persisted_rel.get("capture_failure_reason"),
         "risk_level": rel_risk["risk_level"],
         "website_risk_pct": rel_risk["website_risk_pct"],
         "payment_risk_pct": rel_risk["payment_risk_pct"],
-        "ip": (rel_zb.get("domain_intel") or {}).get("ip"),
-        "ssl_issuer": (rel_zb.get("domain_intel") or {}).get("ssl_issuer"),
+        "ip": (persisted_rel.get("domain_intel") or {}).get("ip"),
+        "ssl_issuer": (persisted_rel.get("domain_intel") or {}).get("ssl_issuer"),
     }
     investigated.append(rel_summary)
 
     # Inspect next-hop domains; enqueue if depth/fan-out budget remains, otherwise record cap reason
     discovered_hops: List[Dict[str, Any]] = []
-    for u in list(rel_zb.get("redirect_chain") or []) + ([rel_zb.get("final_url")] if rel_zb.get("final_url") else []):
+    for u in list(persisted_rel.get("redirect_chain") or []) + ([persisted_rel.get("final_url")] if persisted_rel.get("final_url") else []):
         nh = _norm_host(str(u))
         if nh and "." in nh and nh not in visited_set and not is_social_platform_domain(nh) and not is_trusted_official_domain(nh):
             if not any(h["domain"] == nh for h in discovered_hops):
