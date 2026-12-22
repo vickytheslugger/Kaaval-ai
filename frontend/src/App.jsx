@@ -103,8 +103,9 @@ export default function App() {
   const [vaultReport, setVaultReport] = useState(null);
   const [consolidatedPreview, setConsolidatedPreview] = useState(null);
 
-  // Policy & Status banner
+  // Policy, Threat Feeds & Status banner
   const [rulesYaml, setRulesYaml] = useState("");
+  const [threatFeeds, setThreatFeeds] = useState([]);
   const [banner, setBanner] = useState(null); // { type: "info"|"success"|"error"|"warning", text: string }
   const [busy, setBusy] = useState(false);
 
@@ -248,10 +249,11 @@ export default function App() {
     if (!authToken) return;
     setLoadingCore(true);
     try {
-      const [sRes, aRes, mRes] = await Promise.all([
+      const [sRes, aRes, mRes, fRes] = await Promise.all([
         fetch(`${API}/api/dashboard/stats`, { headers: authHeaders() }),
         fetch(`${API}/api/assessments`, { headers: authHeaders() }),
         fetch(`${API}/api/monitor/status`, { headers: authHeaders() }),
+        fetch(`${API}/api/threat-feeds/status`, { headers: authHeaders() }),
       ]);
       if (sRes.status === 401 || aRes.status === 401) {
         notify("Session expired or invalid. Please sign in again.", "warning");
@@ -260,10 +262,12 @@ export default function App() {
       const sData = sRes.ok ? await sRes.json() : null;
       const aData = aRes.ok ? await aRes.json() : [];
       const mData = mRes.ok ? await mRes.json() : null;
+      const fData = fRes.ok ? await fRes.json() : null;
       if (sData) setStats(sData);
       const list = Array.isArray(aData) ? aData : [];
       setAssessments(list);
       if (mData) setMonitorStatus(mData);
+      if (fData && Array.isArray(fData.feeds)) setThreatFeeds(fData.feeds);
       if (list.length === 0) {
         setSelectedId(null);
         setDetail(null);
@@ -368,10 +372,17 @@ export default function App() {
 
   async function loadRules() {
     if (!authToken) return;
-    const res = await fetch(`${API}/api/rules`, { headers: authHeaders() });
-    if (res.ok) {
-      const data = await res.json();
+    const [rRes, fRes] = await Promise.all([
+      fetch(`${API}/api/rules`, { headers: authHeaders() }),
+      fetch(`${API}/api/threat-feeds/status`, { headers: authHeaders() }),
+    ]);
+    if (rRes.ok) {
+      const data = await rRes.json();
       setRulesYaml(data.raw_yaml || "");
+    }
+    if (fRes.ok) {
+      const fData = await fRes.json();
+      if (Array.isArray(fData.feeds)) setThreatFeeds(fData.feeds);
     }
   }
 
@@ -684,6 +695,31 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) notify(`YAML Validation Error (${res.status}): ${data.detail}`, "error");
       else notify("config/rules.yaml saved and audit-logged. Run Zone B Pipeline to re-score domains.", "success");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSyncThreatFeeds() {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/threat-feeds/sync`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(`Feed Sync Failed (${res.status}): ${data.detail || "Unable to sync"}`, "error");
+        return;
+      }
+      if (Array.isArray(data.feed_statuses)) setThreatFeeds(data.feed_statuses);
+      const errCount = (data.errors || []).length;
+      const unconfCount = (data.unconfigured_feeds || []).length;
+      const msg = `Synced +${data.total_inserted || 0} full URL(s) from official feeds.${unconfCount ? ` Unconfigured: ${unconfCount}.` : ""}${errCount ? ` Failures: ${errCount}.` : ""}`;
+      notify(msg, errCount > 0 || unconfCount > 0 ? "warning" : "success");
+      await loadCore();
+    } catch (e) {
+      notify(`Threat feed sync error: ${e.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -1096,7 +1132,12 @@ export default function App() {
               6. Complaint Intake
             </button>
             <button className={`tab ${tab === "rules" ? "active" : ""}`} onClick={() => setTab("rules")}>
-              7. Risk Policy (YAML)
+              7. Risk Policy &amp; Threat Feeds
+              {threatFeeds.some((f) => f.status === "failed" || f.status === "unconfigured") && (
+                <span className="badge FAILED" style={{ marginLeft: 6 }}>
+                  {threatFeeds.filter((f) => f.status === "failed" || f.status === "unconfigured").length} Attention
+                </span>
+              )}
             </button>
           </nav>
 
@@ -1533,24 +1574,86 @@ export default function App() {
           )}
 
           {tab === "rules" && (
-            <div className="card">
-              <div className="row" style={{ marginBottom: 10 }}>
-                <div>
-                  <h2>Risk &amp; Threat-Feed Policy Editor (config/rules.yaml)</h2>
-                  <span style={{ fontSize: 12, color: "#94a3b8" }}>
-                    Configure website &amp; payment rule weights, risk thresholds, and threat-intelligence sources cleanly with audit logging.
-                  </span>
+            <div style={{ display: "grid", gap: 14 }}>
+              <div className="card">
+                <div className="row" style={{ marginBottom: 10 }}>
+                  <div>
+                    <h2>Official Threat Intelligence Feeds (Exact Full-URL Matching)</h2>
+                    <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                      Synced URLs are stored and matched by full URL so one abusive path never blacklists an entire shared host.
+                    </span>
+                  </div>
+                  <button
+                    className="btn primary"
+                    disabled={busy || !hasPerm("monitoring:configure")}
+                    title={!hasPerm("monitoring:configure") ? "Restricted to Analyst, Admin, or Nodal Officer" : "Sync official URLhaus, OpenPhish, and PhishTank feeds"}
+                    onClick={handleSyncThreatFeeds}
+                  >
+                    {busy ? "Syncing..." : "Sync Official Feeds"}
+                  </button>
                 </div>
-                <button
-                  className="btn success"
-                  disabled={busy || !canConfigurePolicy}
-                  title={!canConfigurePolicy ? "Restricted to Admin or Nodal Officer (DIG)" : "Save rules.yaml"}
-                  onClick={handleSaveRules}
-                >
-                  Save &amp; Audit-Log YAML
-                </button>
+
+                <div className="qr-grid">
+                  {threatFeeds.map((tf) => {
+                    const statusKey = (tf.status || "never_synced").toUpperCase();
+                    const statusLabel =
+                      tf.status === "unconfigured"
+                        ? "UNCONFIGURED"
+                        : tf.status === "failed"
+                        ? "FAILED"
+                        : tf.status === "synced"
+                        ? "SYNCED"
+                        : tf.status === "local_only"
+                        ? "LOCAL DB"
+                        : tf.status === "disabled"
+                        ? "DISABLED"
+                        : "NEVER SYNCED";
+                    return (
+                      <div key={tf.name} className="qr-card">
+                        <div className="row">
+                          <strong>{tf.name}</strong>
+                          <span className={`badge ${statusKey}`}>{statusLabel}</span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "#cbd5e1", marginTop: 6 }}>
+                          <div><strong>Last Sync:</strong> {tf.last_synced_at ? new Date(tf.last_synced_at).toLocaleString() : "Never synced"}</div>
+                          {tf.last_attempt_at && (
+                            <div><strong>Last Attempt:</strong> {new Date(tf.last_attempt_at).toLocaleString()}</div>
+                          )}
+                          <div><strong>Stored Entries:</strong> {tf.indicators_total ?? 0}{tf.last_inserted > 0 ? ` (+${tf.last_inserted} new)` : ""} • <strong>Reliability:</strong> {tf.reliability ?? "N/A"}</div>
+                        </div>
+                        {tf.last_error && (
+                          <div style={{ marginTop: 6, padding: "6px 8px", borderRadius: 6, background: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", fontSize: 11, color: "#fca5a5" }}>
+                            <strong>{tf.status === "unconfigured" ? "Configuration Required:" : "Feed Failure:"}</strong> {tf.last_error}
+                          </div>
+                        )}
+                        {tf.terms && (
+                          <div style={{ fontSize: 10.5, color: "#94a3b8", marginTop: 6 }}>{tf.terms}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-              <textarea className="yaml" value={rulesYaml} onChange={(e) => setRulesYaml(e.target.value)} />
+
+              <div className="card">
+                <div className="row" style={{ marginBottom: 10 }}>
+                  <div>
+                    <h2>Risk &amp; Threat-Feed Policy Editor (config/rules.yaml)</h2>
+                    <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                      Configure website &amp; payment rule weights, risk thresholds, and threat-intelligence sources cleanly with audit logging.
+                    </span>
+                  </div>
+                  <button
+                    className="btn success"
+                    disabled={busy || !canConfigurePolicy}
+                    title={!canConfigurePolicy ? "Restricted to Admin or Nodal Officer (DIG)" : "Save rules.yaml"}
+                    onClick={handleSaveRules}
+                  >
+                    Save &amp; Audit-Log YAML
+                  </button>
+                </div>
+                <textarea className="yaml" value={rulesYaml} onChange={(e) => setRulesYaml(e.target.value)} />
+              </div>
             </div>
           )}
         </>

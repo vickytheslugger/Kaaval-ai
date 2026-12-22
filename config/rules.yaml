@@ -60,7 +60,7 @@ website_red_flags:
   - { id: "COR_04", category: "Correlation", label: "Repeated payment identifier across multiple scams", weight: 10 }
 
 threat_feeds:
-  - { name: "TN_Police_Internal_Blocklist", enabled: true, reliability: 1.00, feed_type: "local_db", default_status: "Confirmed Blacklisted", reason_category: "Law Enforcement Verified" }
-  - { name: "URLhaus", enabled: true, reliability: 0.90, feed_type: "url_list", default_status: "Reported", reason_category: "Malware/Phishing URL Feed" }
-  - { name: "PhishTank", enabled: true, reliability: 0.85, feed_type: "phishing_feed", default_status: "Reported", reason_category: "Community Phishing Feed" }
-  - { name: "OpenPhish", enabled: true, reliability: 0.85, feed_type: "url_list", default_status: "Suspected", reason_category: "Automated Phishing Feed" }
+  - { name: "TN_Police_Internal_Blocklist", enabled: true, reliability: 1.00, feed_type: "local_db", default_status: "Confirmed Blacklisted", reason_category: "Law Enforcement Verified", terms: "Internal departmental database entries" }
+  - { name: "URLhaus", enabled: true, reliability: 0.90, feed_type: "url_list", default_status: "Reported", reason_category: "Malware/Phishing URL Feed", url: "https://urlhaus-api.abuse.ch/v1/urls/recent/", auth_env: "URLHAUS_AUTH_KEY", terms: "Free community fair use with abuse.ch Auth-Key (auth.abuse.ch); poll >= 5 min intervals" }
+  - { name: "PhishTank", enabled: true, reliability: 0.85, feed_type: "phishing_feed", default_status: "Reported", reason_category: "Community Phishing Feed", url: "https://data.phishtank.com/data/online-valid.csv", auth_env: "PHISHTANK_APP_KEY", optional_auth: true, terms: "Cisco Talos free community data; descriptive User-Agent required; unauthenticated requests are rate-limited (new registration paused)" }
+  - { name: "OpenPhish", enabled: true, reliability: 0.85, feed_type: "url_list", default_status: "Suspected", reason_category: "Automated Phishing Feed", url: "https://raw.githubusercontent.com/openphish/public_feed/main/feed.txt", terms: "Free community feed for non-commercial use (openphish.com/terms.html); refreshed every 12h" }

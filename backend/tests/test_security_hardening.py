@@ -477,9 +477,27 @@ class TestSecurityHardening(unittest.TestCase):
 
     def test_d4_collector_sandbox_boundary_has_no_hardcoded_exception(self) -> None:
         collector_src = Path("sandbox-worker/collector.py").read_text(encoding="utf-8")
-        self.assertNotIn('ALLOWED_DEMO_HOST = os.getenv("ALLOWED_DEMO_HOST", "mock-scams")', collector_src)
+        guard_src = Path("sandbox-worker/ssrf_guard.py").read_text(encoding="utf-8")
+        compose_src = Path("docker-compose.yml").read_text(encoding="utf-8")
+        risk_src = Path("backend/app/scoring/risk_engine.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("ALLOWED_DEMO_HOST", collector_src)
+        self.assertNotIn("ALLOWED_DEMO_HOST", guard_src)
+        self.assertNotIn("ALLOWED_DEMO_HOST", compose_src)
+        self.assertNotIn("Demo Mock Registrar", collector_src)
+        self.assertNotIn("mock-scams", compose_src)
+        self.assertNotIn("/redirect-", risk_src)
+        self.assertFalse(Path("backend/app/agents/zone_b_stub.py").exists())
+        self.assertFalse(Path("sandbox-worker/mock_scam_server.py").exists())
         self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND", collector_src)
         self.assertIn("pinned_http_fetch", collector_src)
+
+        # Even if ALLOWED_DEMO_HOST is set in env, SSRF guard must still block internal hostnames/ports
+        with patch.dict(os.environ, {"ALLOWED_DEMO_HOST": "internal-demo"}):
+            with self.assertRaises(ssrf_guard.SSRFBlockedError):
+                ssrf_guard.resolve_and_pin_url("http://internal-demo:9090/steal")
+            with self.assertRaises(ssrf_guard.SSRFBlockedError):
+                ssrf_guard.resolve_and_pin_url("http://127.0.0.1:8001/health")
 
     def test_e1_qa_remediation_security_and_chain_regressions(self) -> None:
         from fastapi import UploadFile

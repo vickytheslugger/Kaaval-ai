@@ -40,7 +40,11 @@ from backend.app.evidence.vault import (
     compute_bytes_sha256,
     verify_evidence_vault_integrity,
 )
-from backend.app.intelligence.threat_intel import lookup_threat_intelligence, sync_configured_threat_feeds
+from backend.app.intelligence.threat_intel import (
+    list_threat_feed_statuses,
+    lookup_threat_intelligence,
+    sync_configured_threat_feeds,
+)
 from backend.app.monitoring.domain_monitor import (
     acknowledge_monitoring_alert,
     get_domain_operational_statuses,
@@ -614,11 +618,9 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                     i.normalized_value AS domain,
                     i.correlation_status,
                     c.ncrp_complaint_id,
-                    c.raw_narrative,
-                    COALESCE(b.status, 'Not Found') AS blacklist_status
+                    c.raw_narrative
                 FROM indicators i
                 JOIN complaints c ON c.id = i.complaint_id
-                LEFT JOIN blacklist_entries b ON LOWER(b.indicator_value) = LOWER(i.normalized_value)
                 WHERE {' AND '.join(where_clauses)}
                 ORDER BY i.normalized_value, i.first_seen DESC
             """
@@ -628,6 +630,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
         for row in domains:
             dom = row["domain"]
             url = _resolve_target_url_for_complaint(conn, row, dom)
+            threat_status = lookup_threat_intelligence(conn, url, indicator_type="url").get("status", "Not Found")
             assessment = run_agentic_investigation(
                 conn=conn,
                 indicator_id=str(row["indicator_id"]),
@@ -637,7 +640,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 original_url=url,
                 narrative=row["raw_narrative"],
                 correlation_status=row["correlation_status"],
-                blacklist_status=row["blacklist_status"],
+                blacklist_status=threat_status,
                 use_llm=use_llm,
                 force_rescan=force_rescan,
             )
@@ -1457,7 +1460,10 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 JOIN indicators i ON i.id = r.indicator_id
                 JOIN complaints c ON c.id = i.complaint_id
                 LEFT JOIN evidence_vault e ON e.id = r.evidence_id
-                LEFT JOIN blacklist_entries b ON LOWER(b.indicator_value) = LOWER(i.normalized_value)
+                LEFT JOIN blacklist_entries b ON (
+                    LOWER(b.indicator_value) = LOWER(e.original_url)
+                    OR (POSITION('://' IN b.indicator_value) = 0 AND LOWER(b.indicator_value) = LOWER(i.normalized_value))
+                )
                 WHERE COALESCE(c.is_archived, FALSE) = FALSE
                 ORDER BY c.id, i.normalized_value, r.verified_at DESC NULLS LAST
                 """
@@ -1683,7 +1689,9 @@ def get_assessment_detail(
             )
             data["custody_disclaimer"] = CHAIN_OF_CUSTODY_DISCLAIMER
             try:
-                data["threat_intel"] = lookup_threat_intelligence(conn, data["domain"], indicator_type="domain")
+                lookup_target = data.get("original_url") or data["domain"]
+                lookup_type = "url" if data.get("original_url") else "domain"
+                data["threat_intel"] = lookup_threat_intelligence(conn, lookup_target, indicator_type=lookup_type)
             except Exception:
                 data["threat_intel"] = {"status": "Unknown", "matches": []}
             norm_dom = str(data.get("domain") or "").lower().removeprefix("www.")
@@ -1917,6 +1925,18 @@ def acknowledge_alert_endpoint(
     if not updated:
         raise HTTPException(status_code=404, detail="Monitoring alert not found.")
     return {"status": "acknowledged", "alert": updated}
+
+
+@app.get("/api/threat-feeds/status")
+def threat_feeds_status_endpoint(
+    current_user: dict = Depends(require_permissions("investigations:read")),
+):
+    """Return configured official threat feeds, auth readiness, last sync timestamp, and failure status."""
+    conn = get_db_conn()
+    try:
+        return {"feeds": list_threat_feed_statuses(conn)}
+    finally:
+        conn.close()
 
 
 @app.post("/api/threat-feeds/sync")

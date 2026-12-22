@@ -18,8 +18,6 @@ from backend.app.scoring.payment_intel import extract_payment_intelligence
 
 ZONE_B_URL = os.getenv("ZONE_B_URL", "http://127.0.0.1:8001")
 
-DEMO_TARGET_MAP = {}  # Production mode: live targets only
-
 def _verify_file_sha256(rel_path: str | None, expected_sha256: str | None) -> bool:
     if not rel_path or not expected_sha256:
         return True
@@ -58,7 +56,7 @@ def fetch_zone_b_raw(
 ) -> Dict[str, Any]:
     """Call Zone B collector (or Redis cache when force_rescan=False) and verify artifact SHA-256."""
     d = domain.lower()
-    target_url = DEMO_TARGET_MAP.get(d, original_url)
+    target_url = original_url
     now = datetime.now(timezone.utc).isoformat()
     ssrf_blocked = False
 

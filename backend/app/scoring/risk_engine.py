@@ -490,8 +490,7 @@ def score_website_risk(
     orig_host = _apex_host(zone_b.get("original_url"))
     final_host = _apex_host(zone_b.get("final_url"))
     is_cross_domain_redirect = bool(orig_host and final_host and orig_host != final_host)
-    is_mock_redirect = any("/redirect-" in u for u in rchain)
-    has_suspicious_redirect = is_cross_domain_redirect or is_mock_redirect
+    has_suspicious_redirect = is_cross_domain_redirect or len(rchain) >= 3
 
     orig_url = (zone_b.get("original_url") or "").lower()
     final_url = (zone_b.get("final_url") or "").lower()

@@ -883,12 +883,12 @@ class TestPhase2AgenticLangGraphWorkflow(unittest.TestCase):
             conn_a,
             {
                 "complaint_id": "comp-job",
-                "indicator_raw_value": "http://mock-scams:9090/amazon-job",
-                "raw_narrative": "Amazon VIP task http://mock-scams:9090/amazon-job",
+                "indicator_raw_value": "https://shared-portal.example/amazon-job",
+                "raw_narrative": "Amazon VIP task https://shared-portal.example/amazon-job",
             },
-            "mock-scams",
+            "shared-portal.example",
         )
-        self.assertEqual(url_a, "http://mock-scams:9090/amazon-job")
+        self.assertEqual(url_a, "https://shared-portal.example/amazon-job")
 
         # Case B: indicator_raw_value is bare domain, no 'url' row for complaint -> extracts from raw_narrative, never cross-complaint
         conn_b = _NoUrlConn()
@@ -896,12 +896,12 @@ class TestPhase2AgenticLangGraphWorkflow(unittest.TestCase):
             conn_b,
             {
                 "complaint_id": "comp-job",
-                "indicator_raw_value": "mock-scams",
-                "raw_narrative": "Amazon VIP task http://mock-scams:9090/amazon-job requested Rs 3000.",
+                "indicator_raw_value": "shared-portal.example",
+                "raw_narrative": "Amazon VIP task https://shared-portal.example/amazon-job requested Rs 3000.",
             },
-            "mock-scams",
+            "shared-portal.example",
         )
-        self.assertEqual(url_b, "http://mock-scams:9090/amazon-job")
+        self.assertEqual(url_b, "https://shared-portal.example/amazon-job")
         self.assertEqual(len(conn_b.cur.queries), 1)
         self.assertIn("complaint_id = %s", conn_b.cur.queries[0][0])
 

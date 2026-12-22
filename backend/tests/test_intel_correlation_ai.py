@@ -225,9 +225,86 @@ class TestIntelCorrelationAndLocalAI(unittest.TestCase):
             fetcher=lambda _: "https://synced-phish.xyz/auth\n# comment\nhttps://synced-phish-2.top/pay\n",
         )
         self.assertEqual(sync_res["total_inserted"], 2)
-        synced = lookup_threat_intelligence(db, "synced-phish.xyz", rules_override=custom_rules)
+        synced = lookup_threat_intelligence(db, "https://synced-phish.xyz/auth", indicator_type="url", rules_override=custom_rules)
         self.assertEqual(synced["status"], "Suspected")
         self.assertEqual(synced["primary_match"]["record_reference"], "https://mock-feed.local/feed.txt#L1")
+        # Full-URL feeds must NEVER blacklist another path or the bare shared host
+        self.assertEqual(lookup_threat_intelligence(db, "synced-phish.xyz", indicator_type="domain", rules_override=custom_rules)["status"], "Not Found")
+        self.assertEqual(lookup_threat_intelligence(db, "https://synced-phish.xyz/clean", indicator_type="url", rules_override=custom_rules)["status"], "Not Found")
+
+    def test_b3_official_feeds_full_url_matching_json_csv_unconfigured_and_status(self) -> None:
+        import os
+        from backend.app.intelligence.threat_intel import (
+            _parse_feed_entries,
+            list_threat_feed_statuses,
+            normalize_url_for_blacklist,
+        )
+
+        # 1. URL parsing handles official URLhaus JSON, PhishTank CSV, and OpenPhish plaintext with full URLs
+        uh_entries = _parse_feed_entries(
+            {"name": "URLhaus", "reason_category": "Malware/Phishing URL Feed"},
+            '{"query_status":"ok","urls":[{"id":99,"url":"https://shared.workers.dev/drop/payload.exe","urlhaus_reference":"https://urlhaus.abuse.ch/url/99/","threat":"malware_download"}]}',
+            "https://urlhaus-api.abuse.ch/v1/urls/recent/",
+        )
+        self.assertEqual(len(uh_entries), 1)
+        self.assertEqual(uh_entries[0][0], "https://shared.workers.dev/drop/payload.exe")
+        self.assertEqual(uh_entries[0][1], "https://urlhaus.abuse.ch/url/99/")
+        self.assertIn("malware_download", uh_entries[0][2])
+
+        pt_csv = "phish_id,url,phish_detail_url,submission_time,verified,verification_time,online,target\n12345,http://Bad.Example/Portal/Login?x=1,https://phishtank.org/phish_detail.php?phish_id=12345,2026-12-22T00:00:00+00:00,yes,2026-12-22T00:05:00+00:00,yes,Other\n"
+        pt_entries = _parse_feed_entries(
+            {"name": "PhishTank", "reason_category": "Community Phishing Feed"},
+            pt_csv,
+            "https://data.phishtank.com/data/online-valid.csv",
+        )
+        self.assertEqual(pt_entries[0][0], "http://bad.example/Portal/Login?x=1")
+        self.assertEqual(pt_entries[0][1], "https://phishtank.org/phish_detail.php?phish_id=12345")
+
+        # 2. Live sync handles unconfigured URLhaus key + PhishTank HTTP 429 + OpenPhish 200 cleanly without leaking keys
+        db = _MockIntelDB()
+        with patch.dict(os.environ, {"URLHAUS_AUTH_KEY": "", "PHISHTANK_APP_KEY": ""}, clear=False), \
+             patch("backend.app.intelligence.threat_intel.httpx.Client") as mock_http_cls:
+            def fake_get(url, headers=None):
+                resp = MagicMock()
+                if "openphish" in url:
+                    resp.status_code = 200
+                    resp.text = "https://shared-free-host.pages.dev/phish-bank\n"
+                    resp.raise_for_status = lambda: None
+                    return resp
+                if "phishtank" in url:
+                    resp.status_code = 429
+                    resp.text = "You have exceeded the request rate limit"
+                    return resp
+                raise AssertionError(f"Unconfigured feed should not be requested: {url}")
+
+            mock_http_cls.return_value.__enter__.return_value.get.side_effect = fake_get
+            sync_res = sync_configured_threat_feeds(db, rules_override=self.rules)
+
+        self.assertEqual(sync_res["total_inserted"], 1)
+        self.assertEqual([u["source_name"] for u in sync_res["unconfigured_feeds"]], ["URLhaus"])
+        self.assertEqual([e["source_name"] for e in sync_res["errors"]], ["PhishTank"])
+        self.assertIn("429", sync_res["errors"][0]["error"])
+
+        # Shared host protection: /phish-bank matches, /legit-site and bare shared host do NOT match
+        self.assertEqual(
+            lookup_threat_intelligence(db, "https://shared-free-host.pages.dev/phish-bank", indicator_type="url", rules_override=self.rules)["status"],
+            "Suspected",
+        )
+        self.assertEqual(
+            lookup_threat_intelligence(db, "https://shared-free-host.pages.dev/legit-site", indicator_type="url", rules_override=self.rules)["status"],
+            "Not Found",
+        )
+        self.assertEqual(
+            lookup_threat_intelligence(db, "shared-free-host.pages.dev", indicator_type="domain", rules_override=self.rules)["status"],
+            "Not Found",
+        )
+
+        # list_threat_feed_statuses surfaces unconfigured state clearly
+        with patch.dict(os.environ, {"URLHAUS_AUTH_KEY": ""}, clear=False):
+            statuses = {f["name"]: f for f in list_threat_feed_statuses(db, rules_override=self.rules)}
+        self.assertEqual(statuses["URLhaus"]["status"], "unconfigured")
+        self.assertEqual(statuses["TN_Police_Internal_Blocklist"]["status"], "local_only")
+        self.assertEqual(normalize_url_for_blacklist("HTTPS://Example.COM:443#frag"), "https://example.com/")
 
     def test_b2_blacklist_match_alone_never_establishes_fraud(self) -> None:
         clean_site = {
