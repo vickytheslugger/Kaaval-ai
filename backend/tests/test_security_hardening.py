@@ -1,5 +1,4 @@
 import asyncio
-import importlib.util
 import os
 import socket
 import sys

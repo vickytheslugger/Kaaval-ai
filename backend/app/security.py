@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
-from fastapi import Depends, HTTPException, Request, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 from backend.app.auth import decode_access_token
 from backend.app.cache.redis_client import get_redis_client

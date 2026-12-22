@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
-from backend.app.agents.zone_b_client import ZONE_B_URL, fetch_zone_b_raw
+from backend.app.agents.zone_b_client import fetch_zone_b_raw
 from backend.app.cache.redis_client import (
     acquire_monitor_lock,
     get_monitor_state,

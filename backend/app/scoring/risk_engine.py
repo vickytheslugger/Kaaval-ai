@@ -1,8 +1,6 @@
 import re
 import json
 import yaml
-import httpx
-from urllib.parse import urlparse
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
@@ -704,7 +702,6 @@ def score_payment_risk(
     qr_summary = pay["qr_summary"]
     has_payment_context = bool(pay["has_payment_context"])
     gateway_status = pay["gateway_status"]
-    gateway_name = pay["gateway"]
     gateway_domain = pay["gateway_domain"]
     personal_upi = bool(pay["personal_upi"])
     personal_upi_conf = pay["personal_upi_confidence"]

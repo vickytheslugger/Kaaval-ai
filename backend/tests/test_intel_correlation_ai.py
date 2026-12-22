@@ -11,7 +11,6 @@ from backend.app.agents import correlator, extractor, local_ai
 from backend.app.agents.workflow import run_agentic_investigation
 from backend.app.graph.fraud_ring import build_fraud_ring_graph
 from backend.app.intelligence.threat_intel import (
-    load_threat_feed_configs,
     lookup_threat_intelligence,
     sync_configured_threat_feeds,
 )
