@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.agents.zone_b_client import ZONE_B_URL, fetch_zone_b_raw
 from backend.app.cache.redis_client import (
     acquire_monitor_lock,
@@ -842,9 +843,14 @@ def _select_monitored_domains(
         where_parts = ["i.indicator_type = 'domain'"]
         params: List[Any] = []
         if domain_filter:
+            target_dom = _apex_host(domain_filter)
+            if is_social_platform_domain(target_dom):
+                return []
             where_parts.append("LOWER(i.normalized_value) = LOWER(%s)")
-            params.append(_apex_host(domain_filter))
+            params.append(target_dom)
         else:
+            where_parts.append("LOWER(i.normalized_value) != ALL(%s)")
+            params.append(sorted(SOCIAL_PLATFORM_DOMAINS))
             where_parts.append("i.correlation_status != 'Whitelisted or Benign'")
             where_parts.append("COALESCE(r.officer_final_category, r.ai_fraud_type, '') != 'Benign/legitimate website'")
 

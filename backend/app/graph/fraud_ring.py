@@ -5,6 +5,7 @@ from urllib.parse import urlparse
 import networkx as nx
 
 from backend.app.agents.correlator import PUBLIC_DNS_PROVIDERS, check_typosquat
+from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.db.connection import get_db_conn
 
 GENERIC_REGISTRAR_MARKERS = (
@@ -19,7 +20,7 @@ GENERIC_REGISTRAR_MARKERS = (
     "not disclosed",
 )
 
-IGNORED_SOCIAL_DOMAINS = {"chat.whatsapp.com", "fb.com", "wa.me", "t.me"}
+IGNORED_SOCIAL_DOMAINS = SOCIAL_PLATFORM_DOMAINS
 
 
 def _is_valid_public_ip(ip_val: Optional[str]) -> bool:
@@ -105,7 +106,7 @@ def build_fraud_ring_graph(
                 FROM indicators i
                 JOIN complaints c ON c.id = i.complaint_id
                 WHERE COALESCE(c.is_archived, FALSE) = FALSE
-                  AND i.indicator_type IN ('domain', 'upi_id', 'phone', 'bank_acc')
+                  AND i.indicator_type IN ('domain', 'upi_id', 'phone', 'bank_acc', 'social_handle')
                 """
             )
             indicators = cur.fetchall()
@@ -163,7 +164,7 @@ def build_fraud_ring_graph(
         cid = ind["ncrp_complaint_id"]
         itype = ind["indicator_type"]
         val = ind["norm_val"]
-        if itype == "domain" and val in IGNORED_SOCIAL_DOMAINS:
+        if itype == "domain" and is_social_platform_domain(val):
             continue
 
         c_node = f"complaint:{cid}"
@@ -184,12 +185,16 @@ def build_fraud_ring_graph(
             n_id = f"bank_acc:{val}"
             _add_typed_node(G, n_id, "bank_acc", val)
             _add_typed_edge(G, c_node, n_id, "REPORTED_BANK_ACC")
+        elif itype == "social_handle":
+            n_id = f"social_handle:{val}"
+            _add_typed_node(G, n_id, "social_handle", val)
+            _add_typed_edge(G, c_node, n_id, "REPORTED_SOCIAL_HANDLE")
 
     # 3. Link Domains -> Hosting IPs, Nameservers, SSL Certs, Registrar+ASN & Redirects
     all_reported_domains: List[str] = sorted(domain_complaints.keys())
     for row in domain_intel_rows:
         dom = row["domain"]
-        if dom in IGNORED_SOCIAL_DOMAINS:
+        if is_social_platform_domain(dom):
             continue
         d_node = f"domain:{dom}"
         if d_node not in G:
@@ -243,7 +248,7 @@ def build_fraud_ring_graph(
             if not u:
                 continue
             r_host = (urlparse(u).hostname or "").lower().removeprefix("www.")
-            if r_host and r_host != dom and "." in r_host and r_host not in IGNORED_SOCIAL_DOMAINS:
+            if r_host and r_host != dom and "." in r_host and not is_social_platform_domain(r_host):
                 r_node = f"domain:{r_host}"
                 _add_typed_node(G, r_node, "domain", r_host)
                 _add_typed_edge(G, d_node, r_node, "REDIRECTS_TO_DOMAIN")

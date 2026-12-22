@@ -3,6 +3,7 @@ from urllib.parse import urlparse
 from typing import Any, Dict, List, Tuple
 
 from backend.app.agents.local_ai import LLMExtractionSchema, extract_with_local_ollama
+from backend.app.agents.platforms import extract_social_profile_from_url, is_social_platform_domain
 from backend.app.scoring.payment_intel import is_valid_upi_vpa, parse_upi_uri
 
 
@@ -49,10 +50,21 @@ def detect_narrative_language(text: str) -> str:
 def regex_extract(text: str) -> Dict[str, List[str]]:
     clean = deobfuscate_text(text)
 
-    # URLs (full http/https + fb.com/t.me/wa.me shorthand)
+    # URLs (full http/https + social/messaging platform shorthands)
     urls = re.findall(r"https?://[^\s,;|\"'<>()]+", clean, flags=re.IGNORECASE)
-    short_social_urls = re.findall(r"\b(?:fb\.com|facebook\.com|t\.me|wa\.me|instagram\.com)/[^\s,;|\"'<>()]+", clean, flags=re.IGNORECASE)
-    urls = list(dict.fromkeys(urls + ["https://" + u for u in short_social_urls if not u.startswith("http")]))
+    short_social_urls = re.findall(
+        r"\b(?:fb\.com|facebook\.com|t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com|api\.whatsapp\.com|instagram\.com|instagr\.am|x\.com|twitter\.com|youtube\.com|youtu\.be|linkedin\.com|threads\.net)/[^\s,;|\"'<>()]+",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    existing_norm_urls = {u.lower().removeprefix("https://").removeprefix("http://") for u in urls}
+    urls = list(dict.fromkeys(
+        urls + [
+            "https://" + u
+            for u in short_social_urls
+            if not u.lower().startswith("http") and u.lower() not in existing_norm_urls
+        ]
+    ))
 
     # Emails (contains a dot after @)
     emails = re.findall(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", clean)
@@ -149,7 +161,14 @@ def extract_indicators_with_metadata(
         add_item("url", u, clean_u)
         dom = extract_domain(clean_u)
         if dom and "." in dom:
-            add_item("domain", dom, dom)
+            if is_social_platform_domain(dom):
+                profile = extract_social_profile_from_url(clean_u)
+                for h_val in profile["social_handles"]:
+                    add_item("social_handle", u, h_val)
+                for ph_val in profile["phones"]:
+                    add_item("phone", u, ph_val)
+            else:
+                add_item("domain", dom, dom)
 
     for upi in merged["upi_ids"]:
         if is_valid_upi_vpa(upi):

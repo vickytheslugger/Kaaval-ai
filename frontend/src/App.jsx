@@ -767,6 +767,7 @@ export default function App() {
     upi_id: "#ec4899",
     phone: "#22c55e",
     bank_acc: "#eab308",
+    social_handle: "#e879f9",
   };
 
   const renderFraudRingSvg = () => {

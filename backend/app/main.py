@@ -29,6 +29,7 @@ from backend.app.cache.redis_client import get_redis_status
 from backend.app.db.connection import get_db_conn
 from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators
+from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.agents.correlator import correlate_indicator
 from backend.app.agents.workflow import run_agentic_investigation
 from backend.app.evidence.vault import (
@@ -525,9 +526,9 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
             where_clauses = [
                 "COALESCE(c.is_archived, FALSE) = FALSE",
                 "i.indicator_type = 'domain'",
-                "i.normalized_value NOT IN ('chat.whatsapp.com', 'fb.com')",
+                "LOWER(i.normalized_value) != ALL(%s)",
             ]
-            params = []
+            params = [sorted(SOCIAL_PLATFORM_DOMAINS)]
 
             if complaint_id:
                 where_clauses.append("c.ncrp_complaint_id = %s")
@@ -563,7 +564,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 ORDER BY i.normalized_value, i.first_seen DESC
             """
             cur.execute(query, tuple(params))
-            domains = cur.fetchall()
+            domains = [d for d in cur.fetchall() if not is_social_platform_domain(d["domain"])]
 
         for row in domains:
             dom = row["domain"]
@@ -803,10 +804,11 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     JOIN complaints c ON c.id = i.complaint_id
                     LEFT JOIN evidence_vault e ON e.id = r.evidence_id
                     WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                      AND LOWER(i.normalized_value) != ALL(%s)
                     ORDER BY i.normalized_value, e.captured_at DESC NULLS LAST, r.id DESC
                 ) latest
                 ORDER BY latest.website_risk_pct DESC
-            """)
+            """, (sorted(SOCIAL_PLATFORM_DOMAINS),))
             return cur.fetchall()
     finally:
         conn.close()
