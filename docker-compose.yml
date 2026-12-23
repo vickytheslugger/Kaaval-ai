@@ -27,25 +27,10 @@ services:
     networks:
       - zone_a_offline_net
 
-  mock-scams:
-    build: ./sandbox-worker
-    container_name: kaaval_mock_scams
-    restart: unless-stopped
-    command: ["python3", "-u", "mock_scam_server.py"]
-    networks:
-      - zone_b_egress_net
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    mem_limit: 256m
-
   zone_b_sandbox:
     build: ./sandbox-worker
     container_name: kaaval_zone_b_sandbox
     restart: unless-stopped
-    environment:
-      ALLOWED_DEMO_HOST: mock-scams
     ports:
       - "127.0.0.1:8001:8001"
     volumes:

@@ -49,6 +49,23 @@ def ensure_schema_migrations() -> None:
             # Threat intelligence metadata columns on blacklist_entries
             cur.execute("ALTER TABLE blacklist_entries ADD COLUMN IF NOT EXISTS record_reference TEXT;")
             cur.execute("ALTER TABLE blacklist_entries ADD COLUMN IF NOT EXISTS retrieved_at TIMESTAMPTZ DEFAULT NOW();")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS threat_feed_status (
+                    feed_name VARCHAR(128) PRIMARY KEY,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    feed_type VARCHAR(64),
+                    status VARCHAR(32) NOT NULL,
+                    last_attempt_at TIMESTAMPTZ,
+                    last_synced_at TIMESTAMPTZ,
+                    last_error TEXT,
+                    indicators_total INTEGER DEFAULT 0,
+                    last_inserted INTEGER DEFAULT 0,
+                    terms TEXT,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                """
+            )
 
             # Ensure unique deduplication index on indicators exists on pre-existing volumes
             cur.execute(

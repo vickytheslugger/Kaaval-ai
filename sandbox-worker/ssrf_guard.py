@@ -92,11 +92,6 @@ def _get_allowed_ports() -> set[int]:
     return ports or set(DEFAULT_ALLOWED_PORTS)
 
 
-def _get_explicit_demo_host() -> str:
-    # No hardcoded security exception; only honored when explicitly configured via env.
-    return (os.getenv("ALLOWED_DEMO_HOST") or "").strip().lower()
-
-
 def is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True if an IPv4/IPv6 address (or embedded IPv4 tunnel address) is non-public/blocked."""
     if isinstance(ip_obj, ipaddress.IPv6Address):
@@ -207,27 +202,24 @@ def resolve_and_pin_url(
     address, and return a PinnedTarget bound to the validated public IP.
     """
     scheme, host, port, path_and_query = validate_url_syntax(raw_url)
-    demo_host = _get_explicit_demo_host()
-    is_explicit_demo = bool(demo_host and host == demo_host and host not in BLOCKED_METADATA_HOSTS)
 
-    if not is_explicit_demo:
-        if host in BLOCKED_METADATA_HOSTS or any(host.endswith(sfx) for sfx in BLOCKED_HOST_SUFFIXES):
-            raise SSRFBlockedError(f"Blocked internal/metadata host: {host}")
+    if host in BLOCKED_METADATA_HOSTS or any(host.endswith(sfx) for sfx in BLOCKED_HOST_SUFFIXES):
+        raise SSRFBlockedError(f"Blocked internal/metadata host: {host}")
 
-        literal_ip = _parse_obfuscated_ip(host)
-        if literal_ip is not None:
-            if is_disallowed_ip(literal_ip):
-                raise SSRFBlockedError(f"Blocked private/loopback/metadata IP: {literal_ip}")
-            ip_str = str(literal_ip)
-            return PinnedTarget(
-                url=raw_url.strip(),
-                scheme=scheme,
-                host=host,
-                port=port,
-                pinned_ip=ip_str,
-                resolved_ips=(ip_str,),
-                path_and_query=path_and_query,
-            )
+    literal_ip = _parse_obfuscated_ip(host)
+    if literal_ip is not None:
+        if is_disallowed_ip(literal_ip):
+            raise SSRFBlockedError(f"Blocked private/loopback/metadata IP: {literal_ip}")
+        ip_str = str(literal_ip)
+        return PinnedTarget(
+            url=raw_url.strip(),
+            scheme=scheme,
+            host=host,
+            port=port,
+            pinned_ip=ip_str,
+            resolved_ips=(ip_str,),
+            path_and_query=path_and_query,
+        )
 
     try:
         infos = resolver(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
@@ -242,7 +234,7 @@ def resolve_and_pin_url(
         except ValueError:
             raise SSRFBlockedError(f"Host {host} returned invalid address '{raw_ip}'")
 
-        if not is_explicit_demo and is_disallowed_ip(ip_obj):
+        if is_disallowed_ip(ip_obj):
             raise SSRFBlockedError(f"Host {host} resolves to blocked private/metadata IP {ip_obj}")
         ip_str = str(ip_obj)
         if ip_str not in resolved_ips:

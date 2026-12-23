@@ -41,6 +41,20 @@ CREATE TABLE blacklist_entries (
 );
 CREATE INDEX idx_blacklist_val ON blacklist_entries(indicator_value);
 
+CREATE TABLE threat_feed_status (
+    feed_name VARCHAR(128) PRIMARY KEY,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    feed_type VARCHAR(64),
+    status VARCHAR(32) NOT NULL,
+    last_attempt_at TIMESTAMPTZ,
+    last_synced_at TIMESTAMPTZ,
+    last_error TEXT,
+    indicators_total INTEGER DEFAULT 0,
+    last_inserted INTEGER DEFAULT 0,
+    terms TEXT,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 -- 4. Financial & UPI Transaction Logs for NetworkX Mule Graph
 CREATE TABLE transactions (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),

@@ -94,7 +94,7 @@ def _query_authorised_passive_dns(domain: str) -> Dict[str, Any]:
         return {"available": False, "source": "authorised_passive_dns", "records": []}
 
 
-def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo: bool = False) -> Dict[str, Any]:
+def collect_domain_intel(domain: str, response_headers: Dict[str, str]) -> Dict[str, Any]:
     intel: Dict[str, Any] = {
         "registrar": None,
         "creation_date": None,
@@ -129,16 +129,7 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], is_demo:
         "ssl_days_remaining": None,
         "historical_dns": {"available": False, "source": None, "records": []},
     }
-    if not domain or is_demo:
-        intel["registrar"] = "Demo Mock Registrar (Offline Mode)"
-        intel["domain_age_days"] = 7
-        intel["hosting_provider"] = "Isolated Demo Target"
-        intel["hosting_organisation"] = "Isolated Demo Target"
-        intel["asn"] = "AS_DEMO"
-        intel["ip"] = "185.220.101.45"
-        intel["resolved_ips"] = ["185.220.101.45"]
-        if "cloudflare" in response_headers.get("server", "").lower():
-            intel["cdn_proxy"] = "Cloudflare"
+    if not domain:
         return intel
 
     # 1. DNS A / AAAA / NS / MX / TXT / CNAME
@@ -565,7 +556,6 @@ async def collect_url(req: CollectRequest):
         with open(os.path.join(EVIDENCE_DIR, f"{safe_name}.html"), "wb") as f:
             f.write(html_bytes)
 
-    demo_env = (os.getenv("ALLOWED_DEMO_HOST") or "").strip().lower()
     return {
         "site_online": site_online,
         "original_url": url,
@@ -577,7 +567,7 @@ async def collect_url(req: CollectRequest):
         "visible_text": visible_text,
         "detected_elements": detected_elements,
         "decoded_qr_payloads": dedup_qrs,
-        "domain_intel": collect_domain_intel(target_domain, response_headers, is_demo=bool(demo_env and host == demo_env)),
+        "domain_intel": collect_domain_intel(target_domain, response_headers),
         "screenshot_path": screenshot_path,
         "screenshot_sha256": screenshot_sha256,
         "html_path": html_path,
