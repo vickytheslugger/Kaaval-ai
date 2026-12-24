@@ -573,7 +573,7 @@ class TestPhase1PaymentIntelAndRiskScoring(unittest.TestCase):
         import pandas as pd
 
         # 1. Raw ncrp_daily_sample.csv narratives containing https://...[.]... must not crash evaluate_dual_risk_in_memory
-        df = pd.read_csv("datasets/ncrp_daily_sample.csv")
+        df = pd.read_csv("backend/tests/fixtures/ncrp_daily_sample.csv")
         with patch("backend.app.scoring.risk_engine.classify_with_local_ollama", return_value={
             "website_type": "Suspicious website - category undetermined",
             "fraud_type": "Suspicious website - category undetermined",

@@ -39,7 +39,7 @@ CREATE TABLE blacklist_entries (
     retrieved_at TIMESTAMPTZ DEFAULT NOW(),
     listed_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX idx_blacklist_val ON blacklist_entries(indicator_value);
+CREATE INDEX idx_blacklist_val ON blacklist_entries USING HASH (LOWER(indicator_value));
 
 CREATE TABLE threat_feed_status (
     feed_name VARCHAR(128) PRIMARY KEY,

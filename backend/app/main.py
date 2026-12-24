@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 from dotenv import load_dotenv
 
@@ -31,10 +33,15 @@ from backend.app.auth import (
 )
 from backend.app.db.connection import get_db_conn
 from backend.app.db.migrations import ensure_schema_migrations
-from backend.app.agents.extractor import extract_indicators
+from backend.app.agents.extractor import extract_indicators, extract_indicators_with_metadata
 from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.agents.correlator import correlate_indicator
 from backend.app.agents.workflow import run_agentic_investigation
+from backend.app.ingestion.doc_parser import (
+    extract_ack_id,
+    parse_complaint_document,
+    parse_tabular_complaints,
+)
 from backend.app.evidence.vault import (
     CHAIN_OF_CUSTODY_DISCLAIMER,
     compute_bytes_sha256,
@@ -197,6 +204,157 @@ def logout_station_user(
     return {"status": "logged_out", "username": current_user["sub"]}
 
 
+def _ingest_complaint_rows(
+    conn,
+    rows: List[Dict[str, str]],
+    *,
+    source_file: str,
+    actor_id: str,
+    actor_role: str,
+    use_llm: bool = True,
+    audit_action: str = "INGEST_AND_CORRELATE",
+    extra_audit_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Ingest normalized complaint rows with indicator extraction, deduplication, and correlation."""
+    ingested_complaints = 0
+    new_indicators_inserted = 0
+    duplicates_skipped = 0
+    extracted_summary: List[Dict[str, Any]] = []
+    seen_batch_keys = set()
+    warnings: List[str] = []
+
+    for rdict in rows:
+        ncrp_id = str(rdict.get("ncrp_complaint_id") or "").strip()
+        narrative = str(rdict.get("raw_narrative") or "").strip()
+        suspect = str(rdict.get("suspect_details") or "").strip()
+        if not ncrp_id or not narrative:
+            continue
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO complaints (ncrp_complaint_id, raw_narrative, suspect_details, source_file)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (ncrp_complaint_id)
+                DO UPDATE SET
+                    raw_narrative = EXCLUDED.raw_narrative,
+                    suspect_details = EXCLUDED.suspect_details,
+                    source_file = EXCLUDED.source_file
+                RETURNING id
+                """,
+                (ncrp_id, narrative, suspect, source_file),
+            )
+            complaint_uuid = cur.fetchone()["id"]
+        ingested_complaints += 1
+
+        items, ex_meta = extract_indicators_with_metadata(narrative, suspect, use_llm=use_llm)
+        if not use_llm:
+            warnings.append("Local Ollama extraction disabled; deterministic multilingual extractor used.")
+        elif ex_meta.get("ai_fallback_used"):
+            warnings.append(
+                f"Local Ollama unavailable ({ex_meta.get('ai_error') or 'offline'}) — deterministic extractor used cleanly."
+            )
+
+        row_indicators = []
+        row_new_count = 0
+
+        for item in items:
+            dedup_key = (str(complaint_uuid), item["indicator_type"], item["normalized_value"].lower())
+            if dedup_key in seen_batch_keys:
+                duplicates_skipped += 1
+                continue
+            seen_batch_keys.add(dedup_key)
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, correlation_status
+                    FROM indicators
+                    WHERE complaint_id = %s
+                      AND indicator_type = %s
+                      AND LOWER(normalized_value) = LOWER(%s)
+                    LIMIT 1
+                    """,
+                    (complaint_uuid, item["indicator_type"], item["normalized_value"]),
+                )
+                existing = cur.fetchone()
+
+            if existing:
+                ind_id = existing["id"]
+                duplicates_skipped += 1
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE indicators SET last_seen = NOW() WHERE id = %s", (ind_id,))
+                corr = {
+                    "correlation_status": existing["correlation_status"],
+                    "blacklist_status": "Checked",
+                    "lookalike": False,
+                }
+            else:
+                corr = correlate_indicator(conn, item["indicator_type"], item["normalized_value"])
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
+                        VALUES (%s, %s, %s, %s, %s)
+                        RETURNING id
+                        """,
+                        (
+                            complaint_uuid,
+                            item["indicator_type"],
+                            item["raw_value"],
+                            item["normalized_value"],
+                            corr["correlation_status"],
+                        ),
+                    )
+                    ind_id = cur.fetchone()["id"]
+                new_indicators_inserted += 1
+                row_new_count += 1
+
+            row_indicators.append({
+                "id": str(ind_id),
+                "type": item["indicator_type"],
+                "value": item["normalized_value"],
+                "correlation_status": corr["correlation_status"],
+                "blacklist_status": corr.get("blacklist_status", "Not Found"),
+                "lookalike": corr.get("lookalike", False),
+            })
+
+        audit_details: Dict[str, Any] = {
+            "ncrp_id": ncrp_id,
+            "source_file": source_file,
+            "indicator_count": len(row_indicators),
+            "new_indicators_inserted": row_new_count,
+            "language": ex_meta.get("language"),
+            "pipeline_stage": "agent_1_extractor",
+            "role": actor_role,
+        }
+        if extra_audit_meta:
+            audit_details.update(extra_audit_meta)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (actor_id, audit_action, "complaint", complaint_uuid, json.dumps(audit_details)),
+            )
+
+        extracted_summary.append({
+            "ncrp_complaint_id": ncrp_id,
+            "language": ex_meta.get("language"),
+            "indicators_found": len(row_indicators),
+            "indicators": row_indicators,
+        })
+
+    return {
+        "complaints_processed": ingested_complaints,
+        "new_indicators_inserted": new_indicators_inserted,
+        "duplicates_skipped": duplicates_skipped,
+        "warnings": list(dict.fromkeys(warnings)),
+        "results": extracted_summary,
+    }
+
+
 @app.post("/api/ingest/ncrp")
 async def ingest_ncrp_file(
     file: UploadFile = File(...),
@@ -207,161 +365,90 @@ async def ingest_ncrp_file(
     filename, raw_bytes = await read_and_validate_upload(file, {".xlsx", ".csv"})
 
     try:
-        if filename.lower().endswith(".xlsx"):
-            df = pd.read_excel(io.BytesIO(raw_bytes))
-        else:
-            df = pd.read_csv(io.BytesIO(raw_bytes))
-    except HTTPException:
-        raise
+        rows = parse_tabular_complaints(filename, raw_bytes)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Failed to parse file: {e}")
 
     conn = get_db_conn()
-    ingested_complaints = 0
-    new_indicators_inserted = 0
-    duplicates_skipped = 0
-    extracted_summary = []
-
     try:
-        def _pick_col(row_dict, candidates):
-            lower_map = {str(k).strip().lower(): v for k, v in row_dict.items()}
-            for c in candidates:
-                val = lower_map.get(c.lower())
-                if val is not None and str(val).strip() not in ("", "nan", "None", "NaT"):
-                    return str(val).strip()
-            return ""
-
-        seen_batch_keys = set()
-
-        for _, row in df.iterrows():
-            rdict = row.to_dict()
-            ncrp_id = _pick_col(rdict, ["Acknowledgement_No", "ncrp_complaint_id", "complaint_id", "ack_no"])
-            narrative = _pick_col(rdict, ["Crime_Additional_Information", "raw_narrative", "narrative", "description", "complaint_text"])
-            suspect = _pick_col(rdict, ["Suspect_Details", "suspect_details", "suspect"])
-            if not ncrp_id or not narrative:
-                continue
-
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO complaints (ncrp_complaint_id, raw_narrative, suspect_details, source_file)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (ncrp_complaint_id)
-                    DO UPDATE SET
-                        raw_narrative = EXCLUDED.raw_narrative,
-                        suspect_details = EXCLUDED.suspect_details,
-                        source_file = EXCLUDED.source_file
-                    RETURNING id
-                    """,
-                    (ncrp_id, narrative, suspect, filename),
-                )
-                complaint_uuid = cur.fetchone()["id"]
-            ingested_complaints += 1
-
-            # Run Agent 1A (Extraction) + Agent 1B (Correlation) with strict deduplication
-            items = extract_indicators(narrative, suspect, use_llm=use_llm)
-            row_indicators = []
-            row_new_count = 0
-
-            for item in items:
-                dedup_key = (str(complaint_uuid), item["indicator_type"], item["normalized_value"])
-                if dedup_key in seen_batch_keys:
-                    duplicates_skipped += 1
-                    continue
-                seen_batch_keys.add(dedup_key)
-
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT id, correlation_status
-                        FROM indicators
-                        WHERE complaint_id = %s
-                          AND indicator_type = %s
-                          AND normalized_value = %s
-                        LIMIT 1
-                        """,
-                        (complaint_uuid, item["indicator_type"], item["normalized_value"]),
-                    )
-                    existing = cur.fetchone()
-
-                if existing:
-                    ind_id = existing["id"]
-                    duplicates_skipped += 1
-                    with conn.cursor() as cur:
-                        cur.execute("UPDATE indicators SET last_seen = NOW() WHERE id = %s", (ind_id,))
-                    corr = {
-                        "correlation_status": existing["correlation_status"],
-                        "blacklist_status": "Checked",
-                        "lookalike": False,
-                    }
-                else:
-                    corr = correlate_indicator(conn, item["indicator_type"], item["normalized_value"])
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
-                            VALUES (%s, %s, %s, %s, %s)
-                            RETURNING id
-                            """,
-                            (
-                                complaint_uuid,
-                                item["indicator_type"],
-                                item["raw_value"],
-                                item["normalized_value"],
-                                corr["correlation_status"],
-                            ),
-                        )
-                        ind_id = cur.fetchone()["id"]
-                    new_indicators_inserted += 1
-                    row_new_count += 1
-
-                row_indicators.append({
-                    "id": str(ind_id),
-                    "type": item["indicator_type"],
-                    "value": item["normalized_value"],
-                    "correlation_status": corr["correlation_status"],
-                    "blacklist_status": corr["blacklist_status"],
-                    "lookalike": corr["lookalike"],
-                })
-
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO audit_log (actor, action, entity_type, entity_id, details)
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    (
-                        current_user["officer_id"],
-                        "INGEST_AND_CORRELATE",
-                        "complaint",
-                        complaint_uuid,
-                        json.dumps({
-                            "ncrp_id": ncrp_id,
-                            "indicator_count": len(row_indicators),
-                            "new_indicators_inserted": row_new_count,
-                            "pipeline_stage": "agent_1_extractor",
-                            "role": current_user["role"],
-                        }),
-                    ),
-                )
-
-            extracted_summary.append({
-                "ncrp_complaint_id": ncrp_id,
-                "indicators_found": len(row_indicators),
-                "indicators": row_indicators,
-            })
-
+        ingested = _ingest_complaint_rows(
+            conn,
+            rows,
+            source_file=filename,
+            actor_id=current_user["officer_id"],
+            actor_role=current_user["role"],
+            use_llm=use_llm,
+            audit_action="INGEST_AND_CORRELATE",
+        )
         conn.commit()
     finally:
         conn.close()
 
     return {
         "file": filename,
-        "complaints_processed": ingested_complaints,
-        "new_indicators_inserted": new_indicators_inserted,
-        "duplicates_skipped": duplicates_skipped,
+        "complaints_processed": ingested["complaints_processed"],
+        "new_indicators_inserted": ingested["new_indicators_inserted"],
+        "duplicates_skipped": ingested["duplicates_skipped"],
+        "warnings": ingested["warnings"],
         "use_llm": use_llm,
-        "results": extracted_summary,
+        "results": ingested["results"],
+    }
+
+
+class TextIngestRequest(BaseModel):
+    text: str
+    complaint_id: Optional[str] = None
+    use_llm: bool = True
+    auto_scan: bool = True
+
+
+@app.post("/api/ingest/text")
+def ingest_pasted_text(
+    req: TextIngestRequest,
+    current_user: dict = Depends(require_permissions("complaints:write")),
+    _: None = Depends(rate_limit("ingest", 20, 60)),
+):
+    """Ingest pasted cyber complaint text (English, Tamil, or Tanglish) and optionally scan."""
+    clean_text = (req.text or "").strip()
+    if len(clean_text) < 3:
+        raise HTTPException(status_code=400, detail="Complaint text is empty or too short.")
+
+    ncrp_id = (req.complaint_id or "").strip() or extract_ack_id(clean_text)
+    conn = get_db_conn()
+    try:
+        ingested = _ingest_complaint_rows(
+            conn,
+            [{"ncrp_complaint_id": ncrp_id, "raw_narrative": clean_text, "suspect_details": ""}],
+            source_file="pasted_text",
+            actor_id=current_user["officer_id"],
+            actor_role=current_user["role"],
+            use_llm=req.use_llm,
+            audit_action="INGEST_COMPLAINT_TEXT",
+            extra_audit_meta={"format": "text"},
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    row_info = (ingested["results"] or [{}])[0]
+    row_indicators = row_info.get("indicators") or []
+    domain_indicators = [x for x in row_indicators if x["type"] == "domain"]
+    scan_res = {"domains_evaluated": 0, "assessments": []}
+    if req.auto_scan and domain_indicators:
+        scan_res = _execute_agentic_pipeline(force_rescan=False, complaint_id=ncrp_id, use_llm=req.use_llm)
+
+    return {
+        "status": "ok",
+        "ncrp_complaint_id": ncrp_id,
+        "format": "text",
+        "language": row_info.get("language"),
+        "indicators_found": len(row_indicators),
+        "indicators": row_indicators,
+        "domains_evaluated": scan_res["domains_evaluated"],
+        "assessments": scan_res["assessments"],
+        "warnings": list(dict.fromkeys(ingested["warnings"] + [w for a in scan_res["assessments"] for w in (a.get("warnings") or [])])),
     }
 
 @app.post("/api/ingest/transactions")
@@ -549,9 +636,6 @@ def get_fraud_ring_graph(
         include_transactions=include_transactions,
     )
 
-from backend.app.ingestion.doc_parser import parse_complaint_document
-
-
 def _resolve_target_url_for_complaint(conn, row: Dict[str, Any], dom: str) -> str:
     """Resolve target URL strictly from the current complaint/indicator without leaking other complaints' URLs."""
     ind_raw = (row.get("indicator_raw_value") or "").strip()
@@ -579,7 +663,13 @@ def _resolve_target_url_for_complaint(conn, row: Dict[str, Any], dom: str) -> st
     return f"https://{dom}"
 
 
-def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional[str] = None, use_llm: bool = True):
+def _execute_agentic_pipeline(
+    force_rescan: bool = False,
+    complaint_id: Optional[str] = None,
+    use_llm: bool = True,
+    progress_callback: Optional[Callable[[str, str, str, Dict[str, Any]], None]] = None,
+    complaint_ids: Optional[List[str]] = None,
+):
     """Incremental LangGraph 4-agent pipeline: TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent."""
     conn = get_db_conn()
     results = []
@@ -590,14 +680,17 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 "i.indicator_type = 'domain'",
                 "LOWER(i.normalized_value) != ALL(%s)",
             ]
-            params = [sorted(SOCIAL_PLATFORM_DOMAINS)]
+            params: List[Any] = [sorted(SOCIAL_PLATFORM_DOMAINS)]
 
-            if complaint_id:
+            if complaint_ids:
+                where_clauses.append("c.ncrp_complaint_id = ANY(%s)")
+                params.append(list(complaint_ids))
+            elif complaint_id:
                 where_clauses.append("c.ncrp_complaint_id = %s")
                 params.append(complaint_id)
 
             if not force_rescan:
-                if complaint_id:
+                if complaint_id or complaint_ids:
                     where_clauses.append(
                         "NOT EXISTS (SELECT 1 FROM risk_assessments ra WHERE ra.indicator_id = i.id)"
                     )
@@ -643,6 +736,7 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
                 blacklist_status=threat_status,
                 use_llm=use_llm,
                 force_rescan=force_rescan,
+                progress_callback=progress_callback,
             )
             results.append(assessment)
 
@@ -662,6 +756,271 @@ def _execute_agentic_pipeline(force_rescan: bool = False, complaint_id: Optional
         "orchestrator": "LangGraph (TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent)",
         "assessments": results,
     }
+
+
+_LIVE_JOBS_LOCK = threading.Lock()
+_LIVE_JOBS: Dict[str, Dict[str, Any]] = {}
+_LIVE_STAGE_DEFS = [
+    ("intake", "1. Intake & Document/Spreadsheet Parsing"),
+    ("extraction", "2. Indicator Extraction & Language Detection"),
+    ("correlation", "3. Threat Feeds & Prior Complaint Correlation"),
+    ("sandbox_capture", "4. Zone B Sandboxed Browser & DNS/WHOIS/SSL"),
+    ("conditional_checks", "5. Conditional Deep Payment & Related-Domain Checks"),
+    ("risk_and_evidence", "6. Risk Scoring, Evidence Vault & Draft Notices"),
+]
+
+
+def _new_live_job(job_id: str, input_label: str) -> Dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "status": "running",
+        "input_label": input_label,
+        "started_at": time.monotonic(),
+        "elapsed_seconds": 0.0,
+        "stages": [
+            {"id": sid, "label": slabel, "status": "pending", "message": "Waiting...", "details": {}}
+            for sid, slabel in _LIVE_STAGE_DEFS
+        ],
+        "warnings": [],
+        "assessments": [],
+        "result": None,
+        "error": None,
+    }
+
+
+def _update_live_stage(
+    job_id: str,
+    stage_id: str,
+    status: str,
+    message: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    with _LIVE_JOBS_LOCK:
+        job = _LIVE_JOBS.get(job_id)
+        if not job:
+            return
+        job["elapsed_seconds"] = round(time.monotonic() - job["started_at"], 2)
+        for st in job["stages"]:
+            if st["id"] == stage_id:
+                st["status"] = status
+                st["message"] = message
+                if details:
+                    st["details"] = details
+                break
+        if len(_LIVE_JOBS) > 100:
+            oldest = next(iter(_LIVE_JOBS))
+            if oldest != job_id:
+                _LIVE_JOBS.pop(oldest, None)
+
+
+def _run_live_investigation_worker(
+    job_id: str,
+    rows: List[Dict[str, str]],
+    *,
+    source_file: str,
+    input_meta: Dict[str, Any],
+    actor_id: str,
+    actor_role: str,
+    use_llm: bool,
+    auto_scan: bool,
+) -> None:
+    all_warnings: List[str] = []
+    try:
+        _update_live_stage(
+            job_id,
+            "intake",
+            "completed",
+            f"Parsed {len(rows)} complaint row(s) from {source_file} ({input_meta.get('format', 'text')}).",
+            input_meta,
+        )
+        _update_live_stage(job_id, "extraction", "running", "Extracting URLs, VPAs, phones, handles, and crypto wallets...")
+
+        conn = get_db_conn()
+        try:
+            ingested = _ingest_complaint_rows(
+                conn,
+                rows,
+                source_file=source_file,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                use_llm=use_llm,
+                audit_action="LIVE_INVESTIGATION_INTAKE",
+                extra_audit_meta={"job_id": job_id, "format": input_meta.get("format", "text")},
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        all_warnings.extend(ingested.get("warnings") or [])
+        all_ind_count = sum(r.get("indicators_found", 0) for r in ingested["results"])
+        domains = [
+            ind for r in ingested["results"] for ind in (r.get("indicators") or []) if ind["type"] == "domain"
+        ]
+        cids = [r["ncrp_complaint_id"] for r in ingested["results"] if r.get("ncrp_complaint_id")]
+        langs = list(dict.fromkeys(r.get("language") or "English" for r in ingested["results"]))
+
+        _update_live_stage(
+            job_id,
+            "extraction",
+            "degraded" if all_warnings else "completed",
+            f"Extracted {all_ind_count} indicator(s) ({', '.join(langs)}); {len(domains)} scannable domain(s).",
+            {"indicators_found": all_ind_count, "domains_found": len(domains), "languages": langs},
+        )
+        _update_live_stage(
+            job_id,
+            "correlation",
+            "completed",
+            f"Correlated {all_ind_count} indicator(s) against stored cases and official URL feeds.",
+        )
+
+        scan_res: Dict[str, Any] = {"domains_evaluated": 0, "assessments": []}
+        if auto_scan and domains and cids:
+            def _on_progress(stage: str, status: str, message: str, details: Dict[str, Any]) -> None:
+                _update_live_stage(job_id, stage, status, message, details)
+                if details.get("warnings"):
+                    for w in details["warnings"]:
+                        if w not in all_warnings:
+                            all_warnings.append(w)
+
+            scan_res = _execute_agentic_pipeline(
+                force_rescan=False,
+                use_llm=use_llm,
+                progress_callback=_on_progress,
+                complaint_ids=cids,
+            )
+            for a in scan_res.get("assessments") or []:
+                for w in a.get("warnings") or []:
+                    if w not in all_warnings:
+                        all_warnings.append(w)
+        else:
+            skip_msg = (
+                "Auto-scan disabled — intake and indicator extraction completed."
+                if not auto_scan
+                else "No scannable website/domain found in complaint; non-web indicators preserved cleanly."
+            )
+            _update_live_stage(job_id, "sandbox_capture", "skipped", skip_msg)
+            _update_live_stage(job_id, "conditional_checks", "skipped", "No web domain investigation required.")
+            _update_live_stage(job_id, "risk_and_evidence", "completed", skip_msg)
+
+        # Mark conditional_checks explicitly once workflow reaches completion
+        with _LIVE_JOBS_LOCK:
+            job = _LIVE_JOBS.get(job_id)
+            if job:
+                for st in job["stages"]:
+                    if st["id"] == "conditional_checks":
+                        if st["status"] == "running":
+                            st["status"] = "completed"
+                            st["message"] = "Conditional deep analysis checks completed."
+                        elif st["status"] == "pending":
+                            st["status"] = "skipped"
+                            st["message"] = "No conditional deep branches triggered."
+                job["status"] = "completed"
+                job["warnings"] = list(dict.fromkeys(all_warnings))
+                job["assessments"] = scan_res.get("assessments") or []
+                job["elapsed_seconds"] = round(time.monotonic() - job["started_at"], 2)
+                job["result"] = {
+                    "complaints_processed": ingested["complaints_processed"],
+                    "new_indicators_inserted": ingested["new_indicators_inserted"],
+                    "domains_evaluated": scan_res.get("domains_evaluated", 0),
+                    "ncrp_complaint_ids": cids,
+                    "results": ingested["results"],
+                }
+    except Exception as exc:
+        with _LIVE_JOBS_LOCK:
+            job = _LIVE_JOBS.get(job_id)
+            if job:
+                job["status"] = "failed"
+                job["error"] = str(exc)
+                job["warnings"] = list(dict.fromkeys(all_warnings))
+                job["elapsed_seconds"] = round(time.monotonic() - job["started_at"], 2)
+                for st in job["stages"]:
+                    if st["status"] in ("pending", "running"):
+                        st["status"] = "failed"
+                        st["message"] = str(exc)
+
+
+@app.post("/api/live/investigate")
+async def start_live_investigation(
+    file: Optional[UploadFile] = File(None),
+    text: Optional[str] = Form(None),
+    complaint_id: Optional[str] = Form(None),
+    use_llm: bool = Form(True),
+    auto_scan: bool = Form(True),
+    current_user: dict = Depends(require_permissions("complaints:write")),
+    _: None = Depends(rate_limit("ingest", 20, 60)),
+):
+    """Unified live intake + stage-progress job launcher for pasted text, PDF, DOCX, XLSX, or CSV."""
+    rows: List[Dict[str, str]] = []
+    source_file = "pasted_text"
+    input_meta: Dict[str, Any] = {"format": "text"}
+
+    if file is not None:
+        filename, raw_bytes = await read_and_validate_upload(
+            file, {".pdf", ".docx", ".doc", ".txt", ".csv", ".xlsx"}
+        )
+        source_file = filename
+        ext = os.path.splitext(filename.lower())[1]
+        try:
+            if ext in (".csv", ".xlsx"):
+                rows = parse_tabular_complaints(filename, raw_bytes)
+                input_meta = {"format": ext.lstrip("."), "rows": len(rows)}
+            else:
+                parsed = parse_complaint_document(filename, raw_bytes)
+                cid = (complaint_id or "").strip() or parsed["detected_complaint_id"]
+                rows = [{"ncrp_complaint_id": cid, "raw_narrative": parsed["text"], "suspect_details": ""}]
+                input_meta = {
+                    "format": parsed["format"],
+                    "pages": parsed["pages"],
+                    "ocr_used": parsed["ocr_used"],
+                    "chars": len(parsed["text"]),
+                }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    else:
+        clean_text = (text or "").strip()
+        if len(clean_text) < 3:
+            raise HTTPException(status_code=400, detail="Provide complaint text or upload a PDF, DOCX, XLSX, or CSV file.")
+        cid = (complaint_id or "").strip() or extract_ack_id(clean_text)
+        rows = [{"ncrp_complaint_id": cid, "raw_narrative": clean_text, "suspect_details": ""}]
+        input_meta = {"format": "text", "chars": len(clean_text)}
+
+    job_id = uuid.uuid4().hex
+    job_snapshot = _new_live_job(job_id, source_file)
+    with _LIVE_JOBS_LOCK:
+        _LIVE_JOBS[job_id] = job_snapshot
+        initial_copy = json.loads(json.dumps({k: v for k, v in job_snapshot.items() if k != "started_at"}))
+
+    worker = threading.Thread(
+        target=_run_live_investigation_worker,
+        args=(job_id, rows),
+        kwargs={
+            "source_file": source_file,
+            "input_meta": input_meta,
+            "actor_id": current_user["officer_id"],
+            "actor_role": current_user["role"],
+            "use_llm": use_llm,
+            "auto_scan": auto_scan,
+        },
+        daemon=True,
+    )
+    worker.start()
+    return initial_copy
+
+
+@app.get("/api/live/jobs/{job_id}")
+def get_live_investigation_status(
+    job_id: str,
+    current_user: dict = Depends(require_permissions("investigations:read")),
+):
+    """Return real-time per-stage progress, honest offline warnings, and completed assessments."""
+    with _LIVE_JOBS_LOCK:
+        job = _LIVE_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Live investigation job not found.")
+        payload = {k: v for k, v in job.items() if k != "started_at"}
+        if payload["status"] == "running":
+            payload["elapsed_seconds"] = round(time.monotonic() - job["started_at"], 2)
+        return json.loads(json.dumps(payload, default=str))
 
 
 @app.post("/api/pipeline/run")

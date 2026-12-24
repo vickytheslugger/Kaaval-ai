@@ -49,6 +49,8 @@ def ensure_schema_migrations() -> None:
             # Threat intelligence metadata columns on blacklist_entries
             cur.execute("ALTER TABLE blacklist_entries ADD COLUMN IF NOT EXISTS record_reference TEXT;")
             cur.execute("ALTER TABLE blacklist_entries ADD COLUMN IF NOT EXISTS retrieved_at TIMESTAMPTZ DEFAULT NOW();")
+            cur.execute("DROP INDEX IF EXISTS idx_blacklist_val;")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_blacklist_val ON blacklist_entries USING HASH (LOWER(indicator_value));")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS threat_feed_status (

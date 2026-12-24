@@ -23,7 +23,14 @@ PROTECTED_BRANDS = [
     "npci.org.in",
     "irctc.co.in",
     "tnpolice.gov.in",
+    "uidai.gov.in",
+    "cert-in.org.in",
+    "incometax.gov.in",
+    "epfindia.gov.in",
+    "indiapost.gov.in",
 ]
+
+_OFFICIAL_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".res.in", ".mil.in")
 
 PUBLIC_DNS_PROVIDERS = (
     "cloudflare.com",
@@ -78,11 +85,14 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
     if not d or is_social_platform_domain(d):
         return {"is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None}
 
-    if any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS):
+    if any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS) or any(
+        d != sfx.lstrip(".") and d.endswith(sfx) for sfx in _OFFICIAL_GOV_SUFFIXES
+    ):
         return {"is_lookalike": False, "matched_brand": None, "similarity": 100.0, "match_type": None, "tld_variant": False, "edit_distance": 0}
 
     base_name = d.split(".")[0]
     d_stem, d_tld = _split_domain_stem(d)
+    d_tokens = [tok for tok in re.split(r"[-_.]", d_stem) if tok]
     d_skel = _normalize_domain_skeleton(base_name)
     d_stem_skel = _normalize_domain_skeleton(d_stem)
 
@@ -97,15 +107,17 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
         for c in (candidate_domains or [])
         if c and not is_social_platform_domain(c)
     ]
+    protected_set = set(PROTECTED_BRANDS)
     for brand in targets:
         if d == brand:
             continue
         brand_base = brand.split(".")[0]
         b_stem, b_tld = _split_domain_stem(brand)
         b_skel = _normalize_domain_skeleton(brand_base)
+        is_protected_brand = brand in protected_set
 
         # 1. Exact TLD variation (same stem, different TLD: e.g. sbi-kyc.xyz vs sbi-kyc.top or zerodha.xyz vs zerodha.com)
-        if d_stem and b_stem and (d_stem == b_stem or d_stem_skel == b_skel) and d_tld != b_tld:
+        if d_stem and b_stem and len(d_stem) >= 4 and (d_stem == b_stem or d_stem_skel == b_skel) and d_tld != b_tld:
             return {
                 "is_lookalike": True,
                 "matched_brand": brand,
@@ -116,7 +128,7 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
             }
 
         # 2. Homoglyph / confusable substitution
-        if d_skel and b_skel and len(b_skel) >= 3 and (d_skel == b_skel or d_stem_skel == b_skel) and base_name != brand_base:
+        if d_skel and b_skel and (len(b_skel) >= 5 or (is_protected_brand and len(b_skel) >= 3)) and (d_skel == b_skel or d_stem_skel == b_skel) and base_name != brand_base:
             return {
                 "is_lookalike": True,
                 "matched_brand": brand,
@@ -126,17 +138,21 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
                 "edit_distance": Levenshtein.distance(d_stem, b_stem),
             }
 
-        # 3. Typographical edit distance (<= 2) on SLD stem
+        # 3. Typographical edit distance (<= 2) and stem similarity (no substring-length partial_ratio FPs)
         dist = Levenshtein.distance(d_stem, b_stem) if (d_stem and b_stem) else 99
-        is_typo = len(b_stem) >= 4 and 1 <= dist <= 2
-
         ratio_full = fuzz.ratio(d, brand)
         ratio_stem = fuzz.ratio(d_stem, b_stem) if (d_stem and b_stem) else 0.0
-        partial = fuzz.partial_ratio(brand_base, base_name) if len(brand_base) >= 3 else 0.0
-        score = max(ratio_full, ratio_stem, partial)
+        is_typo = len(b_stem) >= 4 and len(d_stem) >= 4 and 1 <= dist <= 2 and ratio_stem >= 72.0
 
-        if is_typo and score < 82.0:
-            score = max(score, 85.0)
+        brand_token_hit = is_protected_brand and (
+            (len(b_stem) >= 4 and b_stem in d_stem)
+            or (len(b_stem) >= 3 and b_stem in d_tokens)
+        )
+        score = max(ratio_full, ratio_stem)
+        if brand_token_hit:
+            score = max(score, 86.0)
+        if is_typo and score < 85.0:
+            score = 85.0
 
         if score > best_score:
             best_score = score
@@ -144,10 +160,10 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
             best_dist = dist
             if is_typo:
                 best_type = "typo_variation"
-            elif score >= 75.0:
+            elif score >= 84.0:
                 best_type = "lookalike"
 
-    is_lookalike = best_score >= 75.0 and best_brand is not None
+    is_lookalike = best_score >= 84.0 and best_brand is not None
     return {
         "is_lookalike": is_lookalike,
         "matched_brand": best_brand if is_lookalike else None,

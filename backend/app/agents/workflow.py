@@ -1,7 +1,9 @@
 import json
 import logging
+import threading
+import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Optional, TypedDict
 from urllib.parse import urlparse
 
 from langgraph.graph import END, START, StateGraph
@@ -50,8 +52,32 @@ CLOAK_MARKERS = (
 )
 
 
+_PROGRESS_LOCK = threading.Lock()
+_PROGRESS_CALLBACKS: Dict[str, Callable[[str, str, str, Dict[str, Any]], None]] = {}
+
+
+def _emit_progress(
+    state: Dict[str, Any],
+    stage: str,
+    status: str,
+    message: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    run_id = state.get("progress_run_id")
+    if not run_id:
+        return
+    with _PROGRESS_LOCK:
+        cb = _PROGRESS_CALLBACKS.get(str(run_id))
+    if cb:
+        try:
+            cb(stage, status, message, details or {})
+        except Exception:
+            pass
+
+
 class InvestigationState(TypedDict, total=False):
     conn: Any
+    progress_run_id: Optional[str]
     indicator_id: str
     complaint_id: str
     ncrp_complaint_id: str
@@ -195,6 +221,9 @@ def _assess_low_confidence(state: InvestigationState) -> tuple[bool, List[str], 
     if zb.get("ssrf_blocked") or zb.get("capture_failure_reason") == "DNS resolution failure":
         return False, [], conf
 
+    if is_trusted_official_domain(state.get("domain")) and conf >= 0.90:
+        return False, [], conf
+
     text_len = len((zb.get("visible_text") or "").strip())
     site_online = bool(zb.get("site_online"))
     elems = zb.get("detected_elements") or {}
@@ -210,6 +239,31 @@ def _assess_low_confidence(state: InvestigationState) -> tuple[bool, List[str], 
         reasons.append(f"capture_failure={zb.get('capture_failure_reason')}")
 
     return bool(reasons), reasons, conf
+
+
+_BENIGN_INFRA_HOSTS = (
+    "google.com",
+    "google.co.in",
+    "googleapis.com",
+    "gstatic.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googletagmanager.com",
+    "wikimedia.org",
+    "wikipedia.org",
+    "w3.org",
+    "schema.org",
+    "cloudflare.com",
+    "apple.com",
+    "microsoft.com",
+    "iana.org",
+    "example.com",
+)
+
+
+def _is_benign_infra_host(host: str) -> bool:
+    h = _norm_host(host)
+    return any(h == bh or h.endswith("." + bh) for bh in _BENIGN_INFRA_HOSTS)
 
 
 def _discover_related_domains(
@@ -233,7 +287,7 @@ def _discover_related_domains(
         h = _norm_host(raw_dom_or_url)
         if not h or "." not in h or h in visited or h in seen_cand:
             return
-        if is_social_platform_domain(h) or is_trusted_official_domain(h):
+        if is_social_platform_domain(h) or is_trusted_official_domain(h) or _is_benign_infra_host(h):
             return
         seen_cand.add(h)
         u = raw_dom_or_url.strip() if "://" in str(raw_dom_or_url or "") else f"https://{h}"
@@ -260,16 +314,18 @@ def _discover_related_domains(
         if link:
             add_cand(str(link), "payment_link")
 
-    vis_items, _ = extract_indicators_with_metadata(zone_b.get("visible_text") or "", "", use_llm=False)
-    for item in vis_items:
-        if item.get("indicator_type") == "domain":
-            add_cand(item["normalized_value"], "page_content_link")
+    if not is_trusted_official_domain(p_low):
+        vis_items, _ = extract_indicators_with_metadata(zone_b.get("visible_text") or "", "", use_llm=False)
+        for item in vis_items:
+            if item.get("indicator_type") == "domain":
+                add_cand(item["normalized_value"], "page_content_link")
 
     return candidates
 
 
 def triage_agent_node(state: InvestigationState) -> InvestigationState:
     """Node 1: Multilingual indicator extraction + preliminary triage confidence scoring (Ollama-offline safe)."""
+    _emit_progress(state, "extraction", "running", f"Extracting indicators and detecting language for {state['domain']}...")
     narrative = state.get("narrative") or ""
     domain = state["domain"]
     use_llm = bool(state.get("use_llm", True))
@@ -278,8 +334,9 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
     warnings = list(state.get("warnings") or [])
 
     extracted_items, extract_meta = extract_indicators_with_metadata(narrative, "", use_llm=use_llm)
-    if extract_meta.get("ai_error"):
-        warnings.append(f"Triage extraction AI fallback: {extract_meta['ai_error']}")
+    if extract_meta.get("ai_fallback_used") or not use_llm:
+        reason = extract_meta.get("ai_error") or ("disabled by operator" if not use_llm else "local Ollama unreachable")
+        warnings.append(f"Ollama offline/disabled ({reason}) — deterministic extraction and rule-based scoring completed without invented LLM results.")
     if not extracted_items and complaint_id:
         with conn.cursor() as cur:
             cur.execute(
@@ -362,6 +419,14 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
         ),
     )
 
+    _emit_progress(
+        state,
+        "extraction",
+        "degraded" if (extract_meta.get("ai_fallback_used") or not use_llm) else "completed",
+        f"Triaged {lang_hint} text ({len(extracted_items)} indicators; verdict='{ft_pre}', conf={conf_pre:.2f}).",
+        {"language": lang_hint, "indicators_count": len(extracted_items)},
+    )
+
     return {
         "triage": {
             "language": lang_hint,
@@ -391,11 +456,13 @@ def triage_agent_node(state: InvestigationState) -> InvestigationState:
 
 def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationState:
     """Node 2: Zone B capture with autonomous Android Chrome en-IN mobile retry on 403/blank/cloaked desktop responses."""
+    _emit_progress(state, "sandbox_capture", "running", f"Investigating {state['original_url']} inside isolated Zone B sandbox...")
     conn = state["conn"]
     domain = state["domain"]
     original_url = state["original_url"]
     indicator_id = state["indicator_id"]
     force_rescan = bool(state.get("force_rescan", False))
+    warnings = list(state.get("warnings") or [])
 
     desktop_zb = fetch_zone_b_raw(domain, original_url, mobile_emulation=False, force_rescan=force_rescan)
     retry_trigger = _needs_mobile_retry(desktop_zb)
@@ -424,6 +491,40 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
 
     persisted_zb = save_zone_b_evidence(conn, indicator_id, domain, original_url, chosen_zb)
     has_pay, pay_reasons = _has_payment_page_signals(persisted_zb, state.get("narrative") or "")
+
+    if chosen_zb.get("transport_error"):
+        warnings.append(
+            f"Zone B sandbox or internet unreachable ({persisted_zb.get('capture_failure_reason') or 'connection error'}) — "
+            "live browser/DNS/WHOIS data could not be collected and was not invented."
+        )
+    elif chosen_zb.get("ssrf_blocked"):
+        warnings.append("Target URL blocked by Zone B SSRF protection (internal/private destinations never accessed).")
+    elif not persisted_zb.get("site_online"):
+        warnings.append(
+            f"Target site did not load ({persisted_zb.get('capture_failure_reason') or 'unreachable'}) — "
+            "HTTP/page content not invented and content rules excluded."
+        )
+
+    stage_stat = (
+        "degraded"
+        if (chosen_zb.get("transport_error") or chosen_zb.get("ssrf_blocked") or not persisted_zb.get("site_online"))
+        else "completed"
+    )
+    _emit_progress(
+        state,
+        "sandbox_capture",
+        stage_stat,
+        (
+            "Blocked by SSRF protection"
+            if chosen_zb.get("ssrf_blocked")
+            else (
+                f"Capture unavailable ({persisted_zb.get('capture_failure_reason') or 'site dead/offline'}) — saved failed-access record cleanly."
+                if not persisted_zb.get("site_online")
+                else f"Captured live HTTP {persisted_zb.get('http_status')} page in Zone B sandbox."
+            )
+        ),
+        {"http_status": persisted_zb.get("http_status"), "site_online": bool(persisted_zb.get("site_online"))},
+    )
 
     # Update confidence using captured evidence signals
     conf = float(state.get("confidence_score", 0.7))
@@ -500,6 +601,7 @@ def sandbox_investigator_agent_node(state: InvestigationState) -> InvestigationS
         "zone_b": persisted_zb,
         "payment_page_detected": has_pay,
         "confidence_score": conf,
+        "warnings": list(dict.fromkeys(warnings)),
         "agent_trace": trace,
         "decision_log": dlog,
     }
@@ -615,6 +717,7 @@ def gather_more_evidence_node(state: InvestigationState) -> InvestigationState:
     Only raises confidence when the retry uncovers concrete new evidence, based on classifier/risk signals
     (never on raw text length). When nothing new is found, leaves confidence unchanged and logs that fact.
     """
+    _emit_progress(state, "conditional_checks", "running", f"Low confidence ({state.get('confidence_score', 0):.2f}) — probing for additional evidence...")
     conn = state["conn"]
     domain = state["domain"]
     original_url = state["original_url"]
@@ -797,6 +900,7 @@ def route_after_gather_evidence(state: InvestigationState) -> str:
 
 def deep_payment_analysis_node(state: InvestigationState) -> InvestigationState:
     """Conditional Node: Runs deeper payment & QR analysis whenever a payment page/surface is detected."""
+    _emit_progress(state, "conditional_checks", "running", f"Payment surface detected — extracting UPI, bank, crypto, and QR details for {state['domain']}...")
     domain = state["domain"]
     zb = dict(state.get("zone_b") or {})
     elems = dict(zb.get("detected_elements") or {})
@@ -891,6 +995,7 @@ def deep_payment_analysis_node(state: InvestigationState) -> InvestigationState:
 
 def correlation_agent_node(state: InvestigationState) -> InvestigationState:
     """Node 3: Infrastructure correlation + discovery of new related suspect domains for bounded follow-up."""
+    _emit_progress(state, "correlation", "running", f"Checking threat feeds and prior NCRP infrastructure correlation for {state['domain']}...")
     conn = state["conn"]
     domain = state["domain"]
     indicator_id = state["indicator_id"]
@@ -960,6 +1065,14 @@ def correlation_agent_node(state: InvestigationState) -> InvestigationState:
         "sub_actions": [],
     })
 
+    _emit_progress(
+        state,
+        "correlation",
+        "completed",
+        f"Threat status: {state.get('blacklist_status') or 'Not Found'}; related domains discovered: {len(related_candidates)}.",
+        {"related_candidates": len(related_candidates)},
+    )
+
     return {
         "is_lookalike": is_lookalike,
         "correlation_signals": corr_signals,
@@ -995,6 +1108,7 @@ def route_after_correlation(state: InvestigationState) -> str:
 
 def investigate_related_domain_node(state: InvestigationState) -> InvestigationState:
     """Conditional Node: Bounded Zone B investigation of newly discovered related suspect domain."""
+    _emit_progress(state, "conditional_checks", "running", "Following newly discovered related domain within depth cap...")
     queue = list(state.get("related_domain_queue") or [])
     visited = list(state.get("visited_domains") or [])
     visited_set = {_norm_host(d) for d in visited}
@@ -1185,6 +1299,7 @@ def route_after_related_domain(state: InvestigationState) -> str:
 
 def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
     """Node 4: Computes dual risk rationale, persists decision_log & agent_trace, and stages statutory drafts."""
+    _emit_progress(state, "risk_and_evidence", "running", f"Scoring dual risk and hashing evidence vault record for {state['domain']}...")
     conn = state["conn"]
     trace = list(state.get("agent_trace") or [])
     dlog = list(state.get("decision_log") or [])
@@ -1294,11 +1409,18 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
     assessment["related_domain_investigations"] = related_inv
     assessment["deep_payment_analysis"] = deep_pay
     assessment["initial_snapshot_id"] = initial_snapshot_id
-    assessment["warnings"] = list(state.get("warnings") or [])
+    assessment["warnings"] = list(dict.fromkeys(state.get("warnings") or []))
     assessment["errors"] = list(state.get("errors") or [])
     assessment["ncrp_complaint_id"] = state.get("ncrp_complaint_id")
     assessment["cache_hit"] = bool((state.get("zone_b") or {}).get("cache_hit", False))
     assessment["cache_ttl_remaining"] = int((state.get("zone_b") or {}).get("cache_ttl_remaining", 0))
+    _emit_progress(
+        state,
+        "risk_and_evidence",
+        "completed",
+        f"Completed {assessment['risk_level']} Risk (Web {assessment['website_risk_pct']}% | Pay {assessment['payment_risk_pct']}%) — evidence vaulted.",
+        {"assessment_id": assessment.get("assessment_id"), "warnings": assessment["warnings"]},
+    )
     return {"assessment": assessment, "agent_trace": trace, "decision_log": dlog}
 
 
@@ -1370,24 +1492,36 @@ def run_agentic_investigation(
     blacklist_status: str,
     use_llm: bool = True,
     force_rescan: bool = False,
+    progress_callback: Optional[Callable[[str, str, str, Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Execute the conditional LangGraph investigation workflow with capped loops and decision logging."""
-    final_state = investigation_graph.invoke(
-        {
-            "conn": conn,
-            "indicator_id": indicator_id,
-            "complaint_id": complaint_id,
-            "ncrp_complaint_id": ncrp_complaint_id,
-            "domain": domain,
-            "original_url": original_url,
-            "narrative": narrative,
-            "correlation_status": correlation_status,
-            "blacklist_status": blacklist_status,
-            "use_llm": use_llm,
-            "force_rescan": force_rescan,
-            "agent_trace": [],
-            "decision_log": [],
-        },
-        config={"recursion_limit": 25},
-    )
-    return final_state["assessment"]
+    run_id: Optional[str] = None
+    if progress_callback is not None:
+        run_id = uuid.uuid4().hex
+        with _PROGRESS_LOCK:
+            _PROGRESS_CALLBACKS[run_id] = progress_callback
+    try:
+        final_state = investigation_graph.invoke(
+            {
+                "conn": conn,
+                "progress_run_id": run_id,
+                "indicator_id": indicator_id,
+                "complaint_id": complaint_id,
+                "ncrp_complaint_id": ncrp_complaint_id,
+                "domain": domain,
+                "original_url": original_url,
+                "narrative": narrative,
+                "correlation_status": correlation_status,
+                "blacklist_status": blacklist_status,
+                "use_llm": use_llm,
+                "force_rescan": force_rescan,
+                "agent_trace": [],
+                "decision_log": [],
+            },
+            config={"recursion_limit": 25},
+        )
+        return final_state["assessment"]
+    finally:
+        if run_id is not None:
+            with _PROGRESS_LOCK:
+                _PROGRESS_CALLBACKS.pop(run_id, None)

@@ -4,7 +4,7 @@ import { ComplaintsAndIndicatorsTab } from "./components/ComplaintsAndIndicators
 import { MonitoringTab, ReportsAndExportsTab } from "./components/MonitoringAndReportsTab";
 import { KpiDashboard, WorkflowStepper } from "./components/WorkflowOverview";
 
-const API = import.meta.env?.VITE_API_URL || "http://127.0.0.1:8000";
+const API = import.meta.env?.VITE_API_URL ?? "http://127.0.0.1:8000";
 
 const FRAUD_CATEGORIES = [
   "Phishing website",
@@ -106,6 +106,7 @@ export default function App() {
   // Policy, Threat Feeds & Status banner
   const [rulesYaml, setRulesYaml] = useState("");
   const [threatFeeds, setThreatFeeds] = useState([]);
+  const [liveJob, setLiveJob] = useState(null);
   const [banner, setBanner] = useState(null); // { type: "info"|"success"|"error"|"warning", text: string }
   const [busy, setBusy] = useState(false);
 
@@ -753,6 +754,59 @@ export default function App() {
       }
     } catch (err) {
       notify(`Delete error: ${err.message}`, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLiveInvestigate({ fileObj = null, rawText = "", complaintId = "", autoScan = true }) {
+    setBusy(true);
+    setLiveJob(null);
+    try {
+      const fd = new FormData();
+      if (fileObj) fd.append("file", fileObj);
+      else fd.append("text", rawText);
+      if (complaintId) fd.append("complaint_id", complaintId);
+      fd.append("use_llm", String(useLlm));
+      fd.append("auto_scan", String(autoScan));
+
+      const startRes = await fetch(`${API}/api/live/investigate`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: fd,
+      });
+      const startData = await startRes.json();
+      if (!startRes.ok) {
+        notify(`Intake failed (${startRes.status}): ${startData.detail || startRes.statusText}`, "error");
+        return;
+      }
+      setLiveJob(startData);
+
+      let latest = startData;
+      while (latest.status === "running") {
+        await new Promise((r) => setTimeout(r, 350));
+        const pollRes = await fetch(`${API}/api/live/jobs/${latest.job_id}`, { headers: authHeaders() });
+        if (!pollRes.ok) break;
+        latest = await pollRes.json();
+        setLiveJob(latest);
+      }
+
+      if (latest.status === "failed") {
+        notify(`Investigation failed: ${latest.error || "Unknown error"}`, "error");
+      } else {
+        const evalCount = latest.result?.domains_evaluated || 0;
+        const warnCount = (latest.warnings || []).length;
+        notify(
+          `Processed ${latest.result?.complaints_processed || 1} complaint(s) (${evalCount} domain(s) scanned) in ${latest.elapsed_seconds ?? 0}s.`,
+          warnCount > 0 ? "warning" : "success"
+        );
+        await loadCore();
+        if (latest.assessments?.length > 0) {
+          setSelectedId(latest.assessments[0].assessment_id);
+        }
+      }
+    } catch (err) {
+      notify(`Live investigation error: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -1477,99 +1531,160 @@ export default function App() {
           )}
 
           {tab === "ingest" && (
-            <div className="form-grid">
-              <div className="card" style={{ border: "1px solid #38bdf8" }}>
-                <h2>Upload Citizen Complaint Letter (.pdf / .docx / .doc / .txt)</h2>
-                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-                  Extracts URLs, domains, UPI IDs &amp; phone numbers from English, Tamil, and Tanglish narratives and triggers sandboxed Zone B capture.
-                </p>
-                <input
-                  type="text"
-                  className="input"
-                  placeholder="Optional NCRP / CSR / Station Ref ID (auto-detected if blank)"
-                  value={manualComplaintId}
-                  onChange={(e) => setManualComplaintId(e.target.value)}
-                  style={{ marginBottom: 10 }}
-                />
-                <input
-                  type="file"
-                  className="input"
-                  accept=".pdf,.docx,.doc,.txt"
-                  onChange={(e) => setLetterFile(e.target.files?.[0] || null)}
-                />
-                <textarea
-                  className="input"
-                  rows={4}
-                  placeholder="Or paste raw complaint letter text (English / Tamil / Tanglish)..."
-                  value={letterText}
-                  onChange={(e) => setLetterText(e.target.value)}
-                  style={{ marginTop: 10, resize: "vertical" }}
-                />
-                <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
-                  <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-                  Enable local Ollama extraction (with deterministic regex fallback)
-                </label>
-                <label style={{ display: "flex", gap: 8, marginTop: 6, fontSize: 12.5 }}>
-                  <input type="checkbox" checked={autoScanLetter} onChange={(e) => setAutoScanLetter(e.target.checked)} />
-                  Auto-run live Zone B capture immediately on upload
-                </label>
-                <button
-                  className="btn"
-                  style={{ marginTop: 12 }}
-                  disabled={busy || !canIngestScan || (!letterFile && !letterText.trim())}
-                  onClick={() => {
-                    const payloadFile =
-                      letterFile ||
-                      new File([letterText.trim()], "pasted_complaint_letter.txt", { type: "text/plain" });
-                    const cidParam = manualComplaintId.trim()
-                      ? `&complaint_id=${encodeURIComponent(manualComplaintId.trim())}`
-                      : "";
-                    handleUpload(
-                      `/api/ingest/letter?use_llm=${useLlm}&auto_scan=${autoScanLetter}${cidParam}`,
-                      payloadFile,
-                      "Citizen Complaint Letter"
-                    );
-                  }}
-                >
-                  Ingest &amp; Investigate Letter
-                </button>
+            <div style={{ display: "grid", gap: 14 }}>
+              <div className="form-grid">
+                <div className="card" style={{ border: "1px solid #38bdf8" }}>
+                  <h2>Live Complaint Intake (Text / PDF / DOCX / XLSX / CSV)</h2>
+                  <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                    Paste raw English, Tamil, or Tanglish text or upload any complaint letter or spreadsheet (including unfamiliar columns) to watch live stage progress.
+                  </p>
+                  <input
+                    type="text"
+                    className="input"
+                    placeholder="Optional NCRP / CSR / Station Ref ID (auto-detected if blank)"
+                    value={manualComplaintId}
+                    onChange={(e) => setManualComplaintId(e.target.value)}
+                    style={{ marginBottom: 10 }}
+                  />
+                  <input
+                    type="file"
+                    className="input"
+                    accept=".pdf,.docx,.doc,.txt,.csv,.xlsx"
+                    onChange={(e) => setLetterFile(e.target.files?.[0] || null)}
+                  />
+                  <textarea
+                    className="input"
+                    rows={4}
+                    placeholder="Or paste raw complaint text (English / Tamil / Tanglish)..."
+                    value={letterText}
+                    onChange={(e) => setLetterText(e.target.value)}
+                    style={{ marginTop: 10, resize: "vertical" }}
+                  />
+                  <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
+                    <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
+                    Enable local Ollama assistance (falls back cleanly when offline)
+                  </label>
+                  <label style={{ display: "flex", gap: 8, marginTop: 6, fontSize: 12.5 }}>
+                    <input type="checkbox" checked={autoScanLetter} onChange={(e) => setAutoScanLetter(e.target.checked)} />
+                    Auto-run live Zone B capture immediately
+                  </label>
+                  <button
+                    className="btn"
+                    style={{ marginTop: 12 }}
+                    disabled={busy || !canIngestScan || (!letterFile && !letterText.trim())}
+                    onClick={() =>
+                      handleLiveInvestigate({
+                        fileObj: letterFile,
+                        rawText: letterText.trim(),
+                        complaintId: manualComplaintId.trim(),
+                        autoScan: autoScanLetter,
+                      })
+                    }
+                  >
+                    {busy ? "Processing..." : "Run Live Investigation"}
+                  </button>
+                </div>
+
+                <div className="card">
+                  <h2>Batch Spreadsheet Intake (.xlsx / .csv)</h2>
+                  <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                    Batch-ingests spreadsheets including unfamiliar column headers, semicolon/tab delimiters, and missing IDs.
+                  </p>
+                  <input type="file" className="input" accept=".xlsx,.csv" onChange={(e) => setNcrpFile(e.target.files?.[0] || null)} />
+                  <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
+                    <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
+                    Enable local Ollama extraction assistance
+                  </label>
+                  <button
+                    className="btn"
+                    style={{ marginTop: 12 }}
+                    disabled={busy || !canIngestScan || !ncrpFile}
+                    onClick={() =>
+                      handleLiveInvestigate({
+                        fileObj: ncrpFile,
+                        autoScan: autoScanLetter,
+                      })
+                    }
+                  >
+                    Ingest &amp; Investigate Spreadsheet
+                  </button>
+                </div>
+
+                <div className="card">
+                  <h2>Upload UPI / IMPS Transaction Log (.csv)</h2>
+                  <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                    Feeds the NetworkX directed account-to-account mule graph for fan-in/fan-out investigation alerts.
+                  </p>
+                  <input type="file" className="input" accept=".csv" onChange={(e) => setTxnFile(e.target.files?.[0] || null)} />
+                  <button
+                    className="btn"
+                    style={{ marginTop: 12 }}
+                    disabled={busy || !canIngestScan || !txnFile}
+                    onClick={() => handleUpload("/api/ingest/transactions", txnFile, "UPI Transaction Log")}
+                  >
+                    Ingest Transaction Log
+                  </button>
+                </div>
               </div>
 
-              <div className="card">
-                <h2>Upload NCRP Batch Export (.xlsx / .csv)</h2>
-                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-                  Batch-ingests structured NCRP complaint spreadsheets with deduplicated indicator extraction.
-                </p>
-                <input type="file" className="input" accept=".xlsx,.csv" onChange={(e) => setNcrpFile(e.target.files?.[0] || null)} />
-                <label style={{ display: "flex", gap: 8, marginTop: 10, fontSize: 12.5 }}>
-                  <input type="checkbox" checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
-                  Enable local Ollama extraction assistance
-                </label>
-                <button
-                  className="btn"
-                  style={{ marginTop: 12 }}
-                  disabled={busy || !canIngestScan || !ncrpFile}
-                  onClick={() => handleUpload(`/api/ingest/ncrp?use_llm=${useLlm}`, ncrpFile, "NCRP Export")}
-                >
-                  Ingest NCRP Batch File
-                </button>
-              </div>
+              {liveJob && (
+                <div className="card" style={{ border: "1px solid #334155" }}>
+                  <div className="row" style={{ marginBottom: 10 }}>
+                    <div>
+                      <h2 style={{ margin: 0 }}>
+                        Live Pipeline Progress — {liveJob.input_label} ({liveJob.elapsed_seconds ?? 0}s)
+                      </h2>
+                      <span style={{ fontSize: 12, color: "#94a3b8" }}>
+                        Status: <strong>{(liveJob.status || "running").toUpperCase()}</strong>
+                      </span>
+                    </div>
+                    {liveJob.assessments?.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => handleInspectAssessment(liveJob.assessments[0].assessment_id)}
+                      >
+                        Open Case Review ({liveJob.assessments.length})
+                      </button>
+                    )}
+                  </div>
 
-              <div className="card">
-                <h2>Upload UPI / IMPS Transaction Log (.csv)</h2>
-                <p style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
-                  Feeds the NetworkX directed account-to-account mule graph for fan-in/fan-out investigation alerts.
-                </p>
-                <input type="file" className="input" accept=".csv" onChange={(e) => setTxnFile(e.target.files?.[0] || null)} />
-                <button
-                  className="btn"
-                  style={{ marginTop: 12 }}
-                  disabled={busy || !canIngestScan || !txnFile}
-                  onClick={() => handleUpload("/api/ingest/transactions", txnFile, "UPI Transaction Log")}
-                >
-                  Ingest Transaction Log
-                </button>
-              </div>
+                  {liveJob.warnings?.length > 0 && (
+                    <div className="disclaimer-box" style={{ marginBottom: 10, borderColor: "rgba(234,179,8,0.45)", color: "#fde047" }}>
+                      <strong>System / Environment Notices:</strong>
+                      <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
+                        {liveJob.warnings.map((w, i) => (
+                          <li key={i} style={{ fontSize: 12 }}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <div className="trace-timeline">
+                    {(liveJob.stages || []).map((st) => {
+                      const badgeKey =
+                        st.status === "completed"
+                          ? "CAPTURED"
+                          : st.status === "degraded"
+                          ? "Requires"
+                          : st.status === "failed"
+                          ? "FAILED_ACCESS"
+                          : st.status === "running"
+                          ? "Modified"
+                          : "pending";
+                      return (
+                        <div key={st.id} className={`decision-item ${st.status === "running" ? "triggered" : st.status === "degraded" ? "capped" : ""}`}>
+                          <div className="row">
+                            <strong style={{ fontSize: 12.5 }}>{st.label}</strong>
+                            <span className={`badge ${badgeKey}`}>{(st.status || "pending").toUpperCase()}</span>
+                          </div>
+                          <div style={{ fontSize: 12, color: "#cbd5e1", marginTop: 4 }}>{st.message}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

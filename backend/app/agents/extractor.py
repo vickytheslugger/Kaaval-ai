@@ -83,7 +83,8 @@ def _label_social_handle(raw_handle: str, clean_text: str, pos: Optional[int] = 
 def deobfuscate_text(text: str) -> str:
     if not text:
         return ""
-    cleaned = re.sub(r"hxxps?://", lambda m: "https://" if "s" in m.group(0).lower() else "http://", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[\u200b\u200c\u200d\ufeff\u2060]", "", text)
+    cleaned = re.sub(r"hxxps?\s*(?:\[:\]|:)//", lambda m: "https://" if "s" in m.group(0).lower() else "http://", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\[:\]", ":", cleaned)
     cleaned = re.sub(
         r"(?<=[a-zA-Z0-9\]\)])\s*(?:\[\.\]|\(\.\)|\[dot\]|\(dot\))\s*(?=[a-zA-Z0-9])",
@@ -113,7 +114,7 @@ def detect_narrative_language(text: str) -> str:
         return "English"
     has_tamil = bool(re.search(r"[\u0B80-\u0BFF]", text))
     has_tanglish = bool(re.search(
-        r"\b(?:la|nu|sonnanga|panna|anupinen|anupunga|varala|aagiduchu|bro|than|kuduthen|kadan|velai|panam|vanthuchu|eduthutanga)\b",
+        r"\b(?:la|nu|sonnanga|panna|panni|anupinen|anupna|anupunga|varala|aagiduchu|bro|than|kuduthen|kadan|velai|panam|kaasu|vanthuchu|vanthu|eduthutanga|eduthutaanga|emathitanga|katta|ketaanga|kattinen|potta)\b",
         text,
         re.IGNORECASE,
     ))
@@ -131,14 +132,14 @@ def regex_extract(text: str) -> Dict[str, List[str]]:
     clean = deobfuscate_text(raw_text)
 
     # URLs (full http/https + social/messaging platform shorthands + scheme-less www. / obfuscated hosts)
-    urls = re.findall(r"https?://[^\s,;|\"'<>()]+", clean, flags=re.IGNORECASE)
+    urls = re.findall(r"https?://[^\s,;|\"'<>()\u0B80-\u0BFF]+", clean, flags=re.IGNORECASE)
     short_social_urls = re.findall(
-        r"\b(?:fb\.com|facebook\.com|t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com|api\.whatsapp\.com|instagram\.com|instagr\.am|x\.com|twitter\.com|youtube\.com|youtu\.be|linkedin\.com|threads\.net)/[^\s,;|\"'<>()]+",
+        r"\b(?:fb\.com|facebook\.com|t\.me|telegram\.me|wa\.me|chat\.whatsapp\.com|api\.whatsapp\.com|instagram\.com|instagr\.am|x\.com|twitter\.com|youtube\.com|youtu\.be|linkedin\.com|threads\.net)/[^\s,;|\"'<>()\u0B80-\u0BFF]+",
         clean,
         flags=re.IGNORECASE,
     )
     www_urls = re.findall(
-        r"(?<!://)\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s,;|\"'<>()]*)?",
+        r"(?<!://)\bwww\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+(?:/[^\s,;|\"'<>()\u0B80-\u0BFF]*)?",
         clean,
         flags=re.IGNORECASE,
     )
@@ -305,9 +306,25 @@ def extract_indicators_with_metadata(
         labeled_h = h.lower() if (":" in h and not h.startswith("@")) else _label_social_handle(h, combined)
         add_item("social_handle", h, labeled_h)
 
+    _WEBMAIL_DOMAINS = frozenset({
+        "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "yahoo.in",
+        "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com",
+        "me.com", "proton.me", "protonmail.com", "rediffmail.com", "zoho.com",
+        "zohomail.com", "aol.com", "yandex.com", "gmx.com", "mail.com",
+    })
     for em in merged["emails"]:
         if "@" in em and "." in em.split("@")[1]:
-            add_item("email", em, em.lower())
+            norm_em = em.lower().strip()
+            add_item("email", em, norm_em)
+            em_dom = extract_domain(norm_em.split("@", 1)[1])
+            if (
+                em_dom
+                and "." in em_dom
+                and em_dom not in _WEBMAIL_DOMAINS
+                and not is_social_platform_domain(em_dom)
+                and not any(em_dom.endswith(sfx) for sfx in (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".mil.in"))
+            ):
+                add_item("domain", em, em_dom)
 
     for acc in merged["bank_accounts"]:
         digits = re.sub(r"\D", "", acc)

@@ -86,17 +86,22 @@ RISKY_TLDS = (
 
 LURE_HOST_TOKENS = (
     "sign-in", "signin", "login", "verify", "kyc", "secure", "recover",
-    "recoovery", "update", "lending", "loan", "slot", "casino", "bet",
-    "task", "refund", "bigsale", "trade", "crypto", "support", "desk", "bill-pay",
+    "update", "loan", "casino", "bet", "task", "refund", "trade",
+    "crypto", "support", "desk", "bill-pay", "pay", "auth", "account",
+    "claim", "reward", "bonus", "wallet", "subsidy", "grant",
 )
 
 VICTIM_LOSS_PATTERNS = [
     r"\bdebited\b", r"\bcheated\b", r"\bstolen\b", r"\bscam\b", r"\bfraud\b",
-    r"\bthreatened\b", r"\bdigital\s+arrest\b", r"\breturn\s+varala\b",
-    r"\bcard\s+details\b", r"\bkyc\s+expired\b", r"\baccount\s+blocked\b",
-    r"\bhold\s+aagiduchu\b", r"\bpay\s+panna\b", r"\bupi\s+anupinen\b",
+    r"\bthreatened\b", r"\bdigital\s+arrest\b", r"\bextort", r"\bblackmail",
+    r"\botp\s+(?:shared|entered|stolen|took)\b", r"\breturn\s+varala\b",
+    r"\bnever\s+(?:shipped|delivered|received)\b", r"\bpay\s+pann", r"\bblock\s+pann",
+    r"\bkattinen\b", r"\bcard\s+details\b", r"\bkyc\s+expired\b", r"\baccount\s+blocked\b",
+    r"\bhold\s+aagiduchu\b", r"\bpay\s+panna\b", r"\bkatta\s+sonnanga\b",
+    r"\bupi\s+anupinen\b", r"\bkaasu\s+pochu\b", r"\bemath",
     r"\bpanam\s+(?:pochu|kuduthen|anupinen)\b", r"\bematri\b",
-    r"போய்விட்டது", r"ஏமாற்றி", r"மோசடி", r"இழந்தேன்", r"பணம்", r"அனுப்பினேன்",
+    r"போய்விட்டது", r"ஏமாற்றி", r"ஏமாற்ற", r"மோசடி", r"இழந்தேன்", r"பணம்", r"அனுப்பினேன்",
+    r"செலுத்தி", r"அனுப்ப",
 ]
 
 def load_rules(rules_path: Optional[Path | str] = None) -> Dict[str, Any]:
@@ -126,21 +131,24 @@ def is_trusted_official_domain(domain: str | None) -> bool:
     return any(d_low == td or d_low.endswith("." + td) for td in TRUSTED_OFFICIAL_DOMAINS)
 
 _FRAUD_THEME_RULES: List[Tuple[List[str], Tuple[str, str, float]]] = [
-    ([r"\bapk\b", r"\bdownload\s+app\b", r"\binstall\s+apk\b", r"\bmalware\b"], ("Malware/APK-distribution website", "Malware/APK-distribution website", 0.92)),
+    ([r"\bapk\b", r"\bdownload\s+app\b", r"\binstall\s+apk\b", r"\bmalware\b", r"\btrojan\b"], ("Malware/APK-distribution website", "Malware/APK-distribution website", 0.92)),
+    ([r"\bsextort", r"\bmorphed\b", r"\bnude\b", r"\bblackmail"], ("Other cyber-fraud website", "Other cyber-fraud website", 0.90)),
     ([r"\bdigital\s+arrest\b", r"\bcbi\b", r"\btrai\b", r"\benforcement\s+directorate\b", r"\bcustoms\s+parcel\b", r"\bpolice\s+impersonat", r"போலீஸ்"], ("Fake government website", "Impersonation/brand-abuse website", 0.91)),
-    ([r"\bslot\d*\b", r"\bbetting\b", r"\bgambling\b", r"\bcasino\b", r"\brummy\b", r"\baviator\b"], ("Illegal gambling/betting/gaming website", "Illegal gambling/betting/gaming website", 0.92)),
-    ([r"\bjob\b", r"\btask\b", r"\bpart[-\s]?time\b", r"\byoutube\s+like\b", r"\bprepaid\s+mission\b", r"\brecruitment\b", r"\bvelai\b", r"வேலை"], ("Fake job/recruitment website", "Fake job/recruitment website", 0.92)),
-    ([r"\bloan\b", r"\blending\b", r"\binstant\s+credit\b", r"\bquick_cash\b", r"\bkadan\b", r"கடன்"], ("Fake loan website", "Fake loan website", 0.91)),
-    ([r"\bzerodha\b", r"\bcrypto\b", r"\busdt\b", r"\btrading\b", r"\bstock\b", r"\bipo\b", r"\b300%\b", r"பங்கு"], ("Fake investment/trading website", "Cryptocurrency/virtual-asset scam website", 0.93)),
-    # Customer-care/refund checked before courier so bluedart-refund-desk.site maps accurately
-    ([r"\brefund\b", r"\bcustomer[-\s]?care\b", r"\bhelpline\b", r"\bsupport\s+desk\b"], ("Fake customer-care/support website", "Fake customer-care/support website", 0.90)),
-    ([r"\bcourier\b", r"\bbluedart\b", r"\bdtdc\b", r"\bfedex\b", r"\bindia\s+post\b", r"\bdelivery\b", r"\bparcel\b", r"கூரியர்"], ("Fake courier/delivery website", "Fake courier/delivery website", 0.90)),
-    ([r"\btangedco\b", r"\beb\s+bill\b", r"\belectricity\b", r"\bparivahan\b", r"\bchallan\b", r"\baadhaar\b", r"மின்சார"], ("Fake government website", "Phishing website", 0.89)),
-    ([r"\bhotel\b", r"\birctc\b", r"\bflight\b", r"\bticket\b", r"\bbooking\b", r"\bmakemytrip\b"], ("Fake hotel/travel/ticket-booking website", "Fake hotel/travel/ticket-booking website", 0.89)),
+    ([r"\bbetting\b", r"\bgambling\b", r"\bcasino\b", r"\brummy\b", r"\baviator\b", r"\bsportsbook\b"], ("Illegal gambling/betting/gaming website", "Illegal gambling/betting/gaming website", 0.92)),
+    ([r"\bjob\b", r"\btask\b", r"\bpart[-\s]?time\b", r"\bwork\s+from\s+home\b", r"\bwfh\b", r"\bprepaid\b", r"\bvip\s+upgrade\b", r"\breview\s+(?:task|mission)\b", r"\brecruitment\b", r"\bvelai\b", r"வேலை"], ("Fake job/recruitment website", "Fake job/recruitment website", 0.92)),
+    ([r"\bloan\b", r"\bpersonal\s+credit\b", r"\binstant\s+credit\b", r"\binstant\s+loan\b", r"\bkadan\b", r"கடன்(?!\s*(?:கார்டு|அட்டை|card))"], ("Fake loan website", "Fake loan website", 0.91)),
+    ([r"\bcrypto\b", r"\busdt\b", r"\bbitcoin\b", r"\btrading\b", r"\bstock\b", r"\bipo\b", r"\bguaranteed\s+returns\b", r"\bforex\b", r"பங்கு"], ("Fake investment/trading website", "Cryptocurrency/virtual-asset scam website", 0.92)),
+    # Check customer-care/refund before courier so support-refund scams map accurately
+    ([r"\brefund\b", r"\bcustomer[-\s]?care\b", r"\bhelpline\b", r"\bsupport\s+desk\b", r"\btoll[-\s]?free\b"], ("Fake customer-care/support website", "Fake customer-care/support website", 0.90)),
+    ([r"\bcourier\b", r"\bdelivery\b", r"\bparcel\b", r"\bconsignment\b", r"\btracking\b", r"கூரியர்"], ("Fake courier/delivery website", "Fake courier/delivery website", 0.90)),
+    ([r"\beb\s+bill\b", r"\belectricity\b", r"\bwater\s+bill\b", r"\bgas\s+connection\b", r"\bparivahan\b", r"\bchallan\b", r"\baadhaar\b", r"\bepfo\b", r"\bsubsidy\b", r"மின்சார", r"அரசு", r"ஓய்வூதிய", r"உதவித்தொகை", r"ரேஷன்"], ("Fake government website", "Phishing website", 0.89)),
+    ([r"\bhotel\b", r"\bflight\b", r"\bticket\b", r"\bbooking\b", r"\bvisa\b", r"\btravel\b"], ("Fake hotel/travel/ticket-booking website", "Fake hotel/travel/ticket-booking website", 0.89)),
     ([r"\bmatrimony\b", r"\bdating\b", r"\bshaadi\b"], ("Fake matrimony/dating scam website", "Fake matrimony/dating scam website", 0.89)),
-    ([r"\blottery\b", r"\bprize\b", r"\blucky\s+draw\b", r"\bkbc\b", r"பரிசு"], ("Lottery/prize/reward scam website", "Lottery/prize/reward scam website", 0.90)),
-    ([r"\bflipkart\b", r"\bamazon\b", r"\biphone\b", r"\bbigsale\b", r"\bproduto\b", r"\.shop\b", r"ஐபோன்"], ("Fake e-commerce/shopping website", "Fake e-commerce/shopping website", 0.91)),
-    ([r"\bsbi\b", r"\bhdfc\b", r"\bicici\b", r"\baxis\b", r"\bkyc\b", r"\bnetbanking\b", r"\byono\b", r"\bsign[-\s]?in\b", r"\bxfinity\b", r"\bpaypal\b", r"\bbank\b", r"வங்கி"], ("Fake banking/financial website", "Phishing website", 0.93)),
+    ([r"\blottery\b", r"\bprize\b", r"\blucky\s+draw\b", r"\bjackpot\b", r"பரிசு"], ("Lottery/prize/reward scam website", "Lottery/prize/reward scam website", 0.90)),
+    ([r"\bdonat", r"\bcharit", r"\brelief\s+fund\b", r"\bcrowdfund", r"\btemple\s+(?:trust|fund)\b"], ("Charity/donation scam website", "Charity/donation scam website", 0.89)),
+    ([r"\btech\s+support\b", r"\bremote\s+access\b", r"\banydesk\b", r"\bteamviewer\b", r"\bvirus\s+alert\b"], ("Tech-support scam website", "Tech-support scam website", 0.90)),
+    ([r"\be[-\s]?commerce\b", r"\bshopping\b", r"\bdiscount", r"\bcheckout\b", r"\bnever\s+(?:shipped|delivered)\b", r"\biphone\b", r"\border\s+(?:confirm|placed|pannen)\b", r"\.shop\b", r"ஐபோன்"], ("Fake e-commerce/shopping website", "Fake e-commerce/shopping website", 0.90)),
+    ([r"\bkyc\b", r"\bnetbanking\b", r"\bsign[-\s]?in\b", r"\botp\b", r"\bcredit\s+card\b", r"\bdebit\s+card\b", r"\bbank\b", r"வங்கி"], ("Fake banking/financial website", "Phishing website", 0.92)),
 ]
 
 def _sanitize_narrative_for_classification(narrative: str) -> str:
@@ -255,7 +263,26 @@ def classify_fraud_type_with_metadata(
                 "ai_uncertainty_reason": "",
             }
 
+    zero_signal_clean = (
+        website_risk_pct == 0.0
+        and payment_risk_pct == 0.0
+        and not is_lookalike
+        and blacklist_status in ("Not Found", "Unknown")
+        and not has_corroborating_evidence
+        and not has_victim_loss
+    )
+
     if not use_llm:
+        if zero_signal_clean:
+            return {
+                "website_type": "Benign/legitimate website",
+                "fraud_type": "Benign/legitimate website",
+                "confidence": 0.55,
+                "ai_used": False,
+                "ai_fallback_used": True,
+                "ai_uncertainty": "high",
+                "ai_uncertainty_reason": "No technical, payment, or victim-loss risk signals observed; local Ollama skipped.",
+            }
         return {
             "website_type": "Suspicious website - category undetermined",
             "fraud_type": "Suspicious website - category undetermined",
@@ -267,6 +294,16 @@ def classify_fraud_type_with_metadata(
         }
 
     ai_res = _llm_classify_fallback_with_meta(domain, narrative, page_title, visible_text)
+    if ai_res.get("ai_fallback_used") and ai_res.get("website_type") == "Suspicious website - category undetermined" and zero_signal_clean:
+        return {
+            "website_type": "Benign/legitimate website",
+            "fraud_type": "Benign/legitimate website",
+            "confidence": 0.55,
+            "ai_used": False,
+            "ai_fallback_used": True,
+            "ai_uncertainty": "high",
+            "ai_uncertainty_reason": "No technical, payment, or victim-loss risk signals observed and local AI fallback triggered.",
+        }
     return {
         "website_type": ai_res["website_type"],
         "fraud_type": ai_res["fraud_type"],
@@ -725,11 +762,11 @@ def score_payment_risk(
     )
     is_gambling = bool(
         not has_gambling_advisory
-        and re.search(r"\b(?:casino|betting|gambling|rummy|aviator|slot\d*)\b", page_and_domain_text)
+        and re.search(r"\b(?:casino|betting|gambling|rummy|aviator|sportsbook)\b", page_and_domain_text)
     )
     is_commercial_or_institutional = bool(
         re.search(
-            r"\b(?:bank|sbi|hdfc|icici|axis|kyc|government|gov|police|tangedco|eb\s+bill|courier|bluedart|fedex|amazon|flipkart|loan|lending|zerodha|trading|shop|store|order|registration|activation|verification|fee)\b",
+            r"\b(?:bank|kyc|government|gov|police|electricity|utility|eb\s+bill|courier|parcel|delivery|shopping|retail|store|e-?commerce|loan|credit|trading|investment|ticket|booking|visa|customs|clearance|trust|charity|donation|insurance|tax|subsidy|order|registration|activation|verification|fee|membership)\b",
             combined_claim_text,
         )
     )

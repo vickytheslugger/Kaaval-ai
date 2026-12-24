@@ -52,7 +52,7 @@ def is_local_ollama_endpoint(base_url: Optional[str] = None) -> bool:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False
-    if host in ("localhost", "127.0.0.1", "::1", "ollama"):
+    if host in ("localhost", "127.0.0.1", "::1", "ollama", "host.docker.internal"):
         return True
     if os.getenv("OLLAMA_ALLOW_LAN", "").strip().lower() in ("1", "true", "yes"):
         try:

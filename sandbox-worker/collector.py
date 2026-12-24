@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import os
 import re
@@ -94,7 +95,7 @@ def _query_authorised_passive_dns(domain: str) -> Dict[str, Any]:
         return {"available": False, "source": "authorised_passive_dns", "records": []}
 
 
-def collect_domain_intel(domain: str, response_headers: Dict[str, str]) -> Dict[str, Any]:
+def collect_domain_intel(domain: str, response_headers: Dict[str, str], dns_failed: bool = False) -> Dict[str, Any]:
     intel: Dict[str, Any] = {
         "registrar": None,
         "creation_date": None,
@@ -129,7 +130,7 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str]) -> Dict[
         "ssl_days_remaining": None,
         "historical_dns": {"available": False, "source": None, "records": []},
     }
-    if not domain:
+    if not domain or dns_failed:
         return intel
 
     # 1. DNS A / AAAA / NS / MX / TXT / CNAME
@@ -309,7 +310,7 @@ async def collect_url(req: CollectRequest):
             "visible_text": "",
             "detected_elements": {},
             "decoded_qr_payloads": [],
-            "domain_intel": collect_domain_intel(target_domain, {}),
+            "domain_intel": collect_domain_intel(target_domain, {}, dns_failed=True),
             "screenshot_path": None,
             "screenshot_sha256": None,
             "html_path": None,
@@ -417,7 +418,7 @@ async def collect_url(req: CollectRequest):
         page.on("response", lambda r: redirect_chain.append(r.url) if r.status in (301, 302, 303, 307, 308) and r.url not in redirect_chain else None)
 
         try:
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=18000)
+            resp = await page.goto(url, wait_until="domcontentloaded", timeout=12000)
             if ssrf_block_error:
                 raise HTTPException(status_code=403, detail=f"SSRF Protection Triggered: {ssrf_block_error}")
             await page.wait_for_timeout(1500)
@@ -567,7 +568,7 @@ async def collect_url(req: CollectRequest):
         "visible_text": visible_text,
         "detected_elements": detected_elements,
         "decoded_qr_payloads": dedup_qrs,
-        "domain_intel": collect_domain_intel(target_domain, response_headers),
+        "domain_intel": await asyncio.to_thread(collect_domain_intel, target_domain, response_headers),
         "screenshot_path": screenshot_path,
         "screenshot_sha256": screenshot_sha256,
         "html_path": html_path,

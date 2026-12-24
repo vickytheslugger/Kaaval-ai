@@ -12,6 +12,11 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - zone_a_offline_net
 
@@ -24,6 +29,11 @@ services:
       - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - zone_a_offline_net
 
@@ -37,6 +47,7 @@ services:
       - ./evidence_store:/app/evidence_store
     networks:
       - zone_b_egress_net
+      - zone_ab_bridge
     cap_drop:
       - ALL
     security_opt:
@@ -44,9 +55,68 @@ services:
     mem_limit: 1g
     pids_limit: 256
 
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: kaaval_zone_a_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      ZONE_B_URL: http://zone_b_sandbox:8001
+      OLLAMA_BASE_URL: ${OLLAMA_DOCKER_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${KAAVAL_API_PORT:-8080}:8000"
+    volumes:
+      - ./evidence_store:/app/evidence_store
+      - ./datasets:/app/datasets
+      - ./config:/app/config
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      zone_b_sandbox:
+        condition: service_started
+    networks:
+      - zone_a_offline_net
+      - zone_ab_bridge
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_URL: ""
+    container_name: kaaval_ui_frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${KAAVAL_UI_PORT:-3080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - zone_a_offline_net
+
 networks:
   zone_a_offline_net:
     driver: bridge
+  zone_ab_bridge:
+    driver: bridge
+    internal: true
   zone_b_egress_net:
     driver: bridge
 

@@ -1,0 +1,12 @@
+.git
+.venv
+backend/.venv
+frontend/node_modules
+frontend/dist
+evidence_store/*
+!evidence_store/.gitkeep
+datasets/*
+!datasets/.gitkeep
+__pycache__
+*.pyc
+.env
