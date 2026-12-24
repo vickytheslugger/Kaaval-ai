@@ -222,3 +222,66 @@ def extract_social_profile_from_url(url: str) -> Dict[str, Any]:
         "social_handles": list(dict.fromkeys(handles)),
         "phones": list(dict.fromkeys(phones)),
     }
+
+
+PUBLIC_SUFFIX_AND_HOSTING_APEXES = frozenset({
+    # Second-level country/regional suffixes & bare TLDs
+    "gov.in", "nic.in", "co.in", "org.in", "net.in", "ac.in", "edu.in", "res.in",
+    "mil.in", "gen.in", "firm.in", "ind.in", "co.uk", "org.uk", "gov.uk", "ac.uk",
+    "com.au", "gov.au", "net.au", "org.au", "com", "org", "net", "edu", "gov",
+    "mil", "int", "in",
+    # Shared dynamic DNS & free subdomain hosting apex domains (apex itself must not be treated as a target;
+    # individual user subdomains under them remain investigable)
+    "duckdns.org", "ddns.net", "no-ip.com", "no-ip.org", "noip.com", "hopto.org",
+    "zapto.org", "servehttp.com", "dynu.net", "freedns.afraid.org",
+    "pages.dev", "weebly.com", "blogspot.com", "sites.google.com", "firebaseapp.com",
+    "web.app", "wixsite.com", "netlify.app", "vercel.app", "github.io", "herokuapp.com",
+    "workers.dev", "godaddysites.com", "myshopify.com", "framer.app", "gitbook.io",
+})
+
+OFFICIAL_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".res.in", ".mil.in", ".gov", ".mil")
+
+OFFICIAL_GOV_DOMAINS = frozenset({
+    "tnpolice.gov.in",
+    "parivahan.gov.in",
+    "mparivahan.gov.in",
+    "uidai.gov.in",
+    "cert-in.org.in",
+    "incometax.gov.in",
+    "epfindia.gov.in",
+    "indiapost.gov.in",
+    "india.gov.in",
+    "cybercrime.gov.in",
+    "npci.org.in",
+    "rbi.org.in",
+    "irctc.co.in",
+    "tangedco.org",
+    "tnebnet.org",
+})
+
+
+def is_public_suffix_or_hosting_apex(domain_or_url: Optional[str]) -> bool:
+    """Return True if host is a bare public suffix (gov.in, co.in) or free DDNS/hosting apex (duckdns.org)."""
+    host = _extract_host(domain_or_url)
+    if not host:
+        return False
+    return host in PUBLIC_SUFFIX_AND_HOSTING_APEXES
+
+
+def is_official_government_domain(domain_or_url: Optional[str]) -> bool:
+    """Return True if host is an official government/public-authority domain (never a bare suffix)."""
+    host = _extract_host(domain_or_url)
+    if not host or host in PUBLIC_SUFFIX_AND_HOSTING_APEXES:
+        return False
+    if any(host != sfx.lstrip(".") and host.endswith(sfx) for sfx in OFFICIAL_GOV_SUFFIXES):
+        return True
+    return any(host == gd or host.endswith("." + gd) for gd in OFFICIAL_GOV_DOMAINS)
+
+
+def is_non_correlatable_domain(domain_or_url: Optional[str]) -> bool:
+    """Return True if domain is a social platform, bare public suffix/DDNS apex, or official gov domain."""
+    return (
+        is_social_platform_domain(domain_or_url)
+        or is_public_suffix_or_hosting_apex(domain_or_url)
+        or is_official_government_domain(domain_or_url)
+    )

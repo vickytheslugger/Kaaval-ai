@@ -3,7 +3,11 @@ from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.app.agents.local_ai import LLMExtractionSchema, extract_with_local_ollama
-from backend.app.agents.platforms import extract_social_profile_from_url, is_social_platform_domain
+from backend.app.agents.platforms import (
+    extract_social_profile_from_url,
+    is_public_suffix_or_hosting_apex,
+    is_social_platform_domain,
+)
 from backend.app.scoring.payment_intel import (
     _BTC_ADDR_RE,
     _EVM_ADDR_RE,
@@ -290,7 +294,7 @@ def extract_indicators_with_metadata(
                     add_item("social_handle", u, h_val)
                 for ph_val in profile["phones"]:
                     add_item("phone", u, ph_val)
-            else:
+            elif not is_public_suffix_or_hosting_apex(dom):
                 add_item("domain", dom, dom)
 
     for upi in merged["upi_ids"]:
@@ -322,6 +326,7 @@ def extract_indicators_with_metadata(
                 and "." in em_dom
                 and em_dom not in _WEBMAIL_DOMAINS
                 and not is_social_platform_domain(em_dom)
+                and not is_public_suffix_or_hosting_apex(em_dom)
                 and not any(em_dom.endswith(sfx) for sfx in (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".mil.in"))
             ):
                 add_item("domain", em, em_dom)

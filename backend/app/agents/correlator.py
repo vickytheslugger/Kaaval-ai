@@ -5,7 +5,12 @@ from urllib.parse import urlparse
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
 
-from backend.app.agents.platforms import is_social_platform_domain
+from backend.app.agents.platforms import (
+    is_non_correlatable_domain,
+    is_official_government_domain,
+    is_public_suffix_or_hosting_apex,
+    is_social_platform_domain,
+)
 from backend.app.intelligence.threat_intel import lookup_threat_intelligence
 from backend.app.monitoring.domain_monitor import get_domain_operational_statuses
 
@@ -28,6 +33,10 @@ PROTECTED_BRANDS = [
     "incometax.gov.in",
     "epfindia.gov.in",
     "indiapost.gov.in",
+    "parivahan.gov.in",
+    "mparivahan.gov.in",
+    "india.gov.in",
+    "cybercrime.gov.in",
 ]
 
 _OFFICIAL_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".res.in", ".mil.in")
@@ -82,7 +91,7 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
     against PROTECTED_BRANDS and optional peer reported domains.
     """
     d = (domain or "").lower().strip().removeprefix("www.")
-    if not d or is_social_platform_domain(d):
+    if not d or is_non_correlatable_domain(d):
         return {"is_lookalike": False, "matched_brand": None, "similarity": 0.0, "match_type": None, "tld_variant": False, "edit_distance": None}
 
     if any(d == brand or d.endswith("." + brand) for brand in PROTECTED_BRANDS) or any(
@@ -105,7 +114,7 @@ def check_typosquat(domain: str, candidate_domains: Optional[List[str]] = None) 
     targets = list(PROTECTED_BRANDS) + [
         c.lower().removeprefix("www.")
         for c in (candidate_domains or [])
-        if c and not is_social_platform_domain(c)
+        if c and not is_non_correlatable_domain(c)
     ]
     protected_set = set(PROTECTED_BRANDS)
     for brand in targets:
@@ -180,7 +189,10 @@ def find_similar_urls(conn, target_url: str, exclude_complaint_id: Optional[str]
         return []
     norm_target = target_url.strip().lower().rstrip("/")
     parsed_t = urlparse(norm_target if "://" in norm_target else f"https://{norm_target}")
-    t_path = f"{(parsed_t.hostname or '').removeprefix('www.')}{parsed_t.path}".rstrip("/")
+    t_host = (parsed_t.hostname or "").lower().removeprefix("www.")
+    if not t_host or is_non_correlatable_domain(t_host):
+        return []
+    t_path = f"{t_host}{parsed_t.path}".rstrip("/")
 
     with conn.cursor() as cur:
         cur.execute(
@@ -203,7 +215,10 @@ def find_similar_urls(conn, target_url: str, exclude_complaint_id: Optional[str]
         if not cand or cand == norm_target:
             continue
         parsed_c = urlparse(cand if "://" in cand else f"https://{cand}")
-        c_path = f"{(parsed_c.hostname or '').removeprefix('www.')}{parsed_c.path}".rstrip("/")
+        c_host = (parsed_c.hostname or "").lower().removeprefix("www.")
+        if not c_host or is_non_correlatable_domain(c_host):
+            continue
+        c_path = f"{c_host}{parsed_c.path}".rstrip("/")
         score = fuzz.ratio(t_path, c_path)
         if score >= 80.0:
             matches.append({
@@ -267,7 +282,7 @@ def correlate_infrastructure_and_redirects(
     - TLD / typographical variations among reported domains
     """
     d_low = (domain or "").lower().strip().removeprefix("www.")
-    if is_social_platform_domain(d_low):
+    if is_non_correlatable_domain(d_low):
         return {
             "shared_ip_domains": [],
             "shared_nameserver_domains": [],
@@ -291,7 +306,7 @@ def correlate_infrastructure_and_redirects(
         if not u:
             continue
         h = (urlparse(u).hostname or "").lower().removeprefix("www.")
-        if h and h != d_low and "." in h and not is_social_platform_domain(h):
+        if h and h != d_low and "." in h and not is_non_correlatable_domain(h):
             redirect_domains.add(h)
 
     shared_ip_domains: Set[str] = set()
@@ -321,7 +336,7 @@ def correlate_infrastructure_and_redirects(
 
     for r in rows:
         peer_dom = (r["domain"] or "").lower().removeprefix("www.")
-        if not peer_dom or peer_dom == d_low or is_social_platform_domain(peer_dom):
+        if not peer_dom or peer_dom == d_low or is_non_correlatable_domain(peer_dom):
             continue
         peer_domains.append(peer_dom)
         p_intel = r.get("domain_intel") or {}
@@ -360,10 +375,32 @@ def correlate_infrastructure_and_redirects(
 
 
 def correlate_indicator(conn, indicator_type: str, normalized_value: str) -> Dict[str, Any]:
-    if indicator_type == "domain" and is_social_platform_domain(normalized_value):
+    if indicator_type == "domain" and (
+        is_social_platform_domain(normalized_value) or is_public_suffix_or_hosting_apex(normalized_value)
+    ):
+        excl_status = "Platform Excluded" if is_social_platform_domain(normalized_value) else "Excluded Public Suffix"
         return {
-            "correlation_status": "Platform Excluded",
+            "correlation_status": excl_status,
             "blacklist_status": "Not Applicable",
+            "blacklist_meta": None,
+            "threat_matches": [],
+            "requires_corroboration": False,
+            "prior_hits": 0,
+            "related_complaints": [],
+            "similar_urls": [],
+            "lookalike": {
+                "is_lookalike": False,
+                "matched_brand": None,
+                "similarity": 0.0,
+                "match_type": None,
+                "tld_variant": False,
+                "edit_distance": None,
+            },
+        }
+    if indicator_type == "domain" and is_official_government_domain(normalized_value):
+        return {
+            "correlation_status": "Whitelisted or Benign",
+            "blacklist_status": "Not Found",
             "blacklist_meta": None,
             "threat_matches": [],
             "requires_corroboration": False,

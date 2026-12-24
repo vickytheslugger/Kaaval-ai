@@ -407,8 +407,11 @@ export function CaseDetailPanel({
             <div className="intel-cell">
               <div className="k">SSL Issuer &amp; Validity</div>
               <div className="v">
-                {domIntel.ssl_issuer || "No TLS / Unavailable"}
-                {domIntel.ssl_is_valid !== undefined && domIntel.ssl_is_valid !== null ? ` (${domIntel.ssl_is_valid ? "Valid" : "Invalid / Expired"})` : ""}
+                {domIntel.ssl_issuer || (domIntel.ssl_verification_error ? "Certificate present (untrusted)" : "No TLS / Unavailable")}
+                {domIntel.ssl_is_valid !== undefined && domIntel.ssl_is_valid !== null
+                  ? ` (${domIntel.ssl_is_valid ? "Valid" : `Invalid${domIntel.ssl_verification_error ? `: ${domIntel.ssl_verification_error}` : ""}`})`
+                  : ""}
+                {domIntel.ssl_subject ? ` • CN: ${domIntel.ssl_subject}` : ""}
               </div>
             </div>
             <div className="intel-cell">
@@ -455,6 +458,20 @@ export function CaseDetailPanel({
             <div className="intel-cell"><div className="k">UPI / Bank / Crypto</div><div className="v">VPAs: {renderListOrFallback(payFindings.upi_ids || elems.upi_ids, "None")} • Banks: {renderListOrFallback(payFindings.bank_accounts || elems.bank_accounts, "None")} • Crypto: {renderListOrFallback(payFindings.crypto_wallets || elems.crypto_wallets, "None")}</div></div>
           </div>
 
+          {Array.isArray(detail.payment_labeled_indicators) && detail.payment_labeled_indicators.length > 0 && (
+            <div className="disclaimer-box" style={{ marginTop: 8 }}>
+              <strong style={{ fontSize: 12 }}>Payment Indicators by Evidence Source:</strong>
+              <div className="trace-meta" style={{ marginTop: 6 }}>
+                {detail.payment_labeled_indicators.map((item, idx) => (
+                  <span key={`${item.type}-${item.value}-${idx}`} className="trace-chip">
+                    {item.type}: {item.value}{" "}
+                    <strong style={{ color: "#38bdf8" }}>[{(item.sources || []).join(" + ")}]</strong>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {qrList.length > 0 && (
             <div className="qr-grid">
               {qrList.map((qr, idx) => (
@@ -493,6 +510,19 @@ export function CaseDetailPanel({
             <div className="intel-cell"><div className="k">Applicable / Triggered</div><div className="v">{detail.applicable_criteria_count ?? 0} applicable • {webFlags.length + payFlags.length} triggered (wt {detail.weighted_risk_score ?? 0})</div></div>
             <div className="intel-cell"><div className="k">AI Baseline (Advisory)</div><div className="v">{detail.ai_fraud_type || "Undetermined"} ({Math.round((detail.ai_confidence || 0) * 100)}% conf)</div></div>
           </div>
+
+          {detail.score_explanation?.website_formula && (
+            <div className="disclaimer-box" style={{ marginBottom: 8 }}>
+              <div style={{ fontSize: 12 }}>
+                <strong>Score Breakdown:</strong> Website ({detail.score_explanation.website_formula}) • Payment ({detail.score_explanation.payment_formula})
+              </div>
+              {detail.score_explanation.escalation_applied && (
+                <div style={{ color: "#fca5a5", fontSize: 12, marginTop: 4 }}>
+                  {detail.score_explanation.escalation_reason}
+                </div>
+              )}
+            </div>
+          )}
 
           {webFlags.length === 0 && payFlags.length === 0 ? (
             <div className="empty-state">No automated website or payment red flags triggered for this record.</div>

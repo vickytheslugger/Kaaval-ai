@@ -6,7 +6,11 @@ from typing import Dict, Any, List, Tuple, Optional
 
 from backend.app.agents.correlator import correlate_infrastructure_and_redirects
 from backend.app.agents.local_ai import classify_with_local_ollama
-from backend.app.agents.platforms import is_social_platform_domain
+from backend.app.agents.platforms import (
+    is_non_correlatable_domain,
+    is_official_government_domain,
+    is_social_platform_domain,
+)
 from backend.app.scoring.payment_intel import (
     MERCHANT_VPA_PREFIXES,
     RECOGNISED_PAYMENT_GATEWAYS,
@@ -42,11 +46,17 @@ VALID_21_CATEGORIES = [
     "Benign/legitimate website",
 ]
 
-FREE_HOSTING_SUFFIXES = (
+DYNAMIC_DNS_SUFFIXES = (
+    ".duckdns.org", ".ddns.net", ".no-ip.com", ".no-ip.org", ".noip.com",
+    ".hopto.org", ".zapto.org", ".servehttp.com", ".dynu.net", ".freedns.afraid.org",
+)
+
+FREE_HOSTING_SUFFIXES = DYNAMIC_DNS_SUFFIXES + (
     ".pages.dev", ".weebly.com", ".blogspot.com", ".sites.google.com",
     ".firebaseapp.com", ".web.app", ".wixsite.com", ".netlify.app",
-    ".vercel.app", ".github.io", ".herokuapp.com", ".duckdns.org",
+    ".vercel.app", ".github.io", ".herokuapp.com",
     ".workers.dev", ".godaddysites.com", ".myshopify.com",
+    ".framer.app", ".gitbook.io",
 )
 
 TRUSTED_GOV_SUFFIXES = (".gov.in", ".nic.in", ".ac.in", ".edu.in", ".res.in", ".mil.in", ".sbi")
@@ -126,6 +136,8 @@ def is_trusted_official_domain(domain: str | None) -> bool:
     d_low = _apex_host(domain)
     if not d_low or any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES):
         return False
+    if is_official_government_domain(d_low):
+        return True
     if any(d_low != sfx.lstrip(".") and d_low.endswith(sfx) for sfx in TRUSTED_GOV_SUFFIXES):
         return True
     return any(d_low == td or d_low.endswith("." + td) for td in TRUSTED_OFFICIAL_DOMAINS)
@@ -354,6 +366,19 @@ def compute_correlation_signals(conn, indicator_id: str, dom_intel: Dict[str, An
     linked_complaint_count = 0
     prior_takedown_or_block = False
     prior_payment_identifiers: List[str] = []
+    if is_non_correlatable_domain(dom_intel.get("_domain_name")):
+        return {
+            "shared_ip_count": 0,
+            "shared_payment_contact": False,
+            "linked_complaint_count": 0,
+            "multi_upi_same_complaint": False,
+            "flagged_mule_links": [],
+            "prior_takedown_or_block": False,
+            "prior_payment_identifiers": [],
+            "shared_nameserver_domains": [],
+            "shared_ssl_domains": [],
+            "redirect_related_domains": [],
+        }
 
     with conn.cursor() as cur:
         ip_val = dom_intel.get("ip")
@@ -508,11 +533,33 @@ def score_website_risk(
     is_benign = correlation_status == "Whitelisted or Benign"
 
     age = dom_intel.get("domain_age_days")
-    is_free_host = any(d_low.endswith(sfx) for sfx in FREE_HOSTING_SUFFIXES)
+    creation_date = dom_intel.get("creation_date")
+    matched_dyn_dns_sfx = next((sfx for sfx in DYNAMIC_DNS_SUFFIXES if d_low.endswith(sfx)), None)
+    matched_free_host_sfx = next((sfx for sfx in FREE_HOSTING_SUFFIXES if d_low.endswith(sfx)), None)
+    is_dyn_dns = matched_dyn_dns_sfx is not None
+    is_free_host = matched_free_host_sfx is not None
     is_trusted_official = is_trusted_official_domain(d_low)
     is_risky_tld = any(d_low.endswith(tld) for tld in RISKY_TLDS)
     has_lure_token = any(tok in d_low for tok in LURE_HOST_TOKENS)
     has_victim_loss = _has_any_pattern(narrative, VICTIM_LOSS_PATTERNS)
+
+    page_title = zone_b.get("page_title") or ""
+    visible_text = zone_b.get("visible_text") or ""
+    href_urls = elems.get("href_urls") or []
+    page_blob_low = f"{page_title} {visible_text} {' '.join(str(u) for u in href_urls)}".lower()
+    govt_impersonation_signal = bool(
+        re.search(
+            r"\b(?:government\s+(?:app|portal|website)|national\s+informatics\s+centre|\bnic\b|rto\b|parivahan|mparivahan|e-?challan|aadhaar|uidai|epfo|income\s+tax|cyber\s*crime|tn\s*police)\b",
+            f"{d_low} {page_blob_low} {narrative}".lower(),
+        )
+    )
+    apk_download_detected = bool(
+        site_online
+        and (
+            re.search(r"(?:\bdownload\s+apk\b|\binstall\s+apk\b|\.apk\b|\bandroid\s+package\b)", page_blob_low)
+            or any(".apk" in str(u).lower() for u in href_urls)
+        )
+    )
 
     is_established_clean = (not is_free_host) and (
         (is_trusted_official and not is_lookalike and blacklist_status not in ("Confirmed Blacklisted", "Reported"))
@@ -563,16 +610,11 @@ def score_website_risk(
         finding_status = "confirmed"
 
         if rid == "DOM_01" and not is_benign and not is_established_clean:
+            # Trigger "recently registered" ONLY when a real registration age/date exists (never when masked/missing)
             if age is not None and age < 90:
+                finding_status = "confirmed" if age < 30 else "suspected"
                 reason = f"Newly registered domain ({age} days old)."
-                evidence = [f"domain_age_days={age}"]
-            elif is_free_host:
-                reason = f"Hosted on abused free-subdomain platform ({d_low}); apex WHOIS age masked."
-                evidence = [f"free_hosting_domain={d_low}"]
-            elif age is None and (is_risky_tld or has_lure_token or has_victim_loss):
-                finding_status = "suspected"
-                reason = "WHOIS creation date unavailable/redacted on high-risk TLD or reported lure domain."
-                evidence = [f"domain={d_low}", "domain_age_days=None"]
+                evidence = [f"domain_age_days={age}"] + ([f"creation_date={creation_date}"] if creation_date else [])
         elif rid == "DOM_02" and not is_benign and not is_established_clean and any(
             k in (dom_intel.get("registrar") or "").lower() for k in ["privacy", "redacted", "proxy"]
         ):
@@ -580,12 +622,9 @@ def score_website_risk(
             reason = "WHOIS registrar details are privacy-protected."
             evidence = [f"registrar={dom_intel.get('registrar')}"]
         elif rid == "DOM_03" and not is_benign and not is_established_clean and (
-            is_lookalike or is_free_host or has_lure_token or (is_risky_tld and has_victim_loss)
+            is_lookalike or has_lure_token or (is_risky_tld and has_victim_loss)
         ):
-            if is_free_host:
-                reason = f"Subdomain '{domain}' abuses a free hosting platform for phishing/impersonation."
-                evidence = [f"domain={domain}"]
-            elif is_lookalike:
+            if is_lookalike:
                 reason = f"Domain '{domain}' exhibits typosquatting/brand look-alike similarity."
                 evidence = [f"lookalike_domain={domain}"]
             else:
@@ -596,15 +635,40 @@ def score_website_risk(
             evidence = [f"ip={dom_intel.get('ip')}", f"shared_ip_count={shared_ip_count}"]
         elif rid == "DOM_05" and not is_benign and not is_established_clean and (
             is_insecure_http
-            or ("let's encrypt" in (dom_intel.get("ssl_issuer") or "").lower() and (age is None or age < 90))
+            or dom_intel.get("ssl_is_valid") is False
+            or ("let's encrypt" in (dom_intel.get("ssl_issuer") or "").lower() and age is not None and age < 90)
+            or ("let's encrypt" in (dom_intel.get("ssl_issuer") or "").lower() and (is_free_host or is_dyn_dns))
         ):
-            reason = "Unencrypted HTTP transport or short-lived DV SSL on newly registered/unverified domain."
-            evidence = [f"ssl_issuer={dom_intel.get('ssl_issuer')}", f"insecure_http={is_insecure_http}"]
+            if dom_intel.get("ssl_is_valid") is False:
+                err_txt = dom_intel.get("ssl_verification_error") or "Certificate validation failed"
+                reason = f"HTTPS certificate validation failed ({err_txt}) on target domain."
+                evidence = [
+                    f"ssl_issuer={dom_intel.get('ssl_issuer')}",
+                    f"ssl_subject={dom_intel.get('ssl_subject')}",
+                    "ssl_is_valid=False",
+                    f"ssl_error={err_txt}",
+                ]
+            else:
+                reason = "Unencrypted HTTP transport or short-lived DV SSL on newly registered/unverified domain."
+                evidence = [f"ssl_issuer={dom_intel.get('ssl_issuer')}", f"insecure_http={is_insecure_http}"]
+        elif rid == "DOM_06" and not is_benign and not is_established_clean and (is_dyn_dns or is_free_host):
+            host_kind = "free dynamic DNS service" if is_dyn_dns else "free subdomain hosting platform"
+            reason = f"Domain '{d_low}' uses a {host_kind} ({matched_free_host_sfx}), masking underlying operator ownership."
+            evidence = [
+                f"{'dynamic_dns_suffix' if is_dyn_dns else 'free_hosting_suffix'}={matched_free_host_sfx}",
+                f"domain={d_low}",
+            ]
         elif rid == "CNT_01" and not is_benign and not is_established_clean and (
-            elems.get("suspicious_claims") or (has_victim_loss and (has_lure_token or is_free_host or is_risky_tld))
+            elems.get("suspicious_claims")
+            or (govt_impersonation_signal and (is_lookalike or is_dyn_dns or is_free_host or is_risky_tld or has_victim_loss))
+            or (has_victim_loss and (has_lure_token or is_free_host or is_risky_tld))
         ):
             reason = "Deceptive institutional claims or victim-reported impersonation on unverified domain."
-            evidence = [f"suspicious_claims={bool(elems.get('suspicious_claims'))}", f"victim_loss_narrative={has_victim_loss}"]
+            evidence = [
+                f"suspicious_claims={bool(elems.get('suspicious_claims'))}",
+                f"govt_impersonation_signal={govt_impersonation_signal}",
+                f"victim_loss_narrative={has_victim_loss}",
+            ]
         elif rid == "CNT_02" and not is_benign and not is_established_clean and (
             elems.get("suspicious_claims") or has_victim_loss
         ):
@@ -616,6 +680,9 @@ def score_website_risk(
         elif rid == "CNT_04" and has_suspicious_redirect and not is_benign and not is_established_clean:
             reason = f"Suspicious URL redirection observed ({len(rchain)} hops)."
             evidence = [f"redirect_hops={len(rchain)}", f"final_url={zone_b.get('final_url')}"]
+        elif rid == "CNT_05" and apk_download_detected and not is_benign and not is_established_clean:
+            reason = "Live page promotes direct APK / executable installation on an unverified domain."
+            evidence = ["apk_download_detected=True", f"page_title={page_title}"]
         elif rid == "COR_01" and blacklist_status in ("Confirmed Blacklisted", "Reported", "Suspected"):
             finding_status = "confirmed" if blacklist_status == "Confirmed Blacklisted" else "suspected"
             reason = f"Matched configured threat intelligence source with status '{blacklist_status}' (corroborating evidence still required)."
@@ -658,11 +725,14 @@ def score_website_risk(
         "suspected_website_risk_pct": suspected_pct,
         "is_benign": is_benign,
         "is_established_clean": is_established_clean,
+        "is_dyn_dns": is_dyn_dns,
         "is_free_host": is_free_host,
         "is_risky_tld": is_risky_tld,
         "has_lure_token": has_lure_token,
         "has_victim_loss": has_victim_loss,
         "has_suspicious_redirect": has_suspicious_redirect,
+        "govt_impersonation_signal": govt_impersonation_signal,
+        "apk_download_detected": apk_download_detected,
     }
 
 
@@ -735,6 +805,37 @@ def score_payment_risk(
     crypto_addresses = identifiers["crypto_addresses"]
     payment_links = identifiers["payment_links"]
     card_inputs = identifiers["card_inputs"]
+
+    page_qr_ids = pay.get("page_or_qr_identifiers") or {
+        "upi_vpas": upi_vpas,
+        "bank_accounts": bank_accounts,
+        "ifsc_codes": ifsc_codes,
+        "crypto_addresses": crypto_addresses,
+        "payment_links": payment_links,
+    }
+    page_or_qr_vpas = page_qr_ids["upi_vpas"]
+    page_or_qr_banks = page_qr_ids["bank_accounts"]
+    page_or_qr_cryptos = page_qr_ids["crypto_addresses"]
+    page_or_qr_payment_links = page_qr_ids["payment_links"]
+    has_page_or_qr_payment_context = bool(pay.get("has_page_or_qr_payment_context", pay.get("has_payment_context")))
+    has_checkout_interface = bool(pay.get("has_checkout_interface", elems.get("payment_page")))
+    page_or_qr_personal_upi = bool(pay.get("page_or_qr_personal_upi", False))
+    page_or_qr_has_crypto = bool(pay.get("page_or_qr_has_crypto", False))
+    page_or_qr_gift_card = bool(pay.get("page_or_qr_gift_card", False))
+
+    src_lookup: Dict[Tuple[str, str], str] = {
+        (item["type"], str(item["value"]).lower()): "+".join(item["sources"])
+        for item in (pay.get("labeled_indicators") or [])
+    }
+
+    def _ev_tag(ind_type: str, label_key: str, values: List[str], fmt_fn=None) -> List[str]:
+        out = []
+        for val in values:
+            val_s = str(val)
+            src = src_lookup.get((ind_type, val_s.lower()), "unknown")
+            rendered = fmt_fn(val_s) if fmt_fn else val_s
+            out.append(f"{label_key}={rendered} [source={src}]")
+        return out
 
     qr_summary = pay["qr_summary"]
     has_payment_context = bool(pay["has_payment_context"])
@@ -814,11 +915,18 @@ def score_payment_risk(
             seen_rule_ids.add(rid)
 
             w = float(rule["weight"])
-            has_artifacts = bool(decoded_qrs or payment_links or bank_accounts or crypto_addresses or upi_vpas)
-            if not site_online and not has_artifacts and rid in ("PAY_06", "PAY_07", "PAY_08", "PAY_09", "PAY_10", "PAY_13", "PAY_16"):
+            has_page_qr_artifacts = bool(
+                decoded_qrs
+                or page_or_qr_payment_links
+                or page_or_qr_banks
+                or page_or_qr_cryptos
+                or page_or_qr_vpas
+                or has_checkout_interface
+            )
+            if not site_online and not has_page_qr_artifacts and rid in ("PAY_06", "PAY_07", "PAY_08", "PAY_09", "PAY_10", "PAY_13", "PAY_16"):
                 continue
 
-            # Determine per-rule applicability so unused rails don't distort the denominator
+            # Determine per-rule applicability cleanly, keeping page-based rules strictly on page/QR evidence
             is_applicable = False
             if rid in ("PAY_01", "PAY_11", "PAY_12", "PAY_14"):
                 is_applicable = True
@@ -831,11 +939,11 @@ def score_payment_risk(
             elif rid == "PAY_05":
                 is_applicable = bool(upi_vpas or bank_accounts or crypto_addresses or multi_upi_same_complaint)
             elif rid == "PAY_06":
-                is_applicable = bool(payment_links or redirect_payment_domains or has_suspicious_redirect)
+                is_applicable = bool(page_or_qr_payment_links or redirect_payment_domains or (has_page_or_qr_payment_context and has_suspicious_redirect))
             elif rid == "PAY_07":
-                is_applicable = bool(site_online or gateway_status != "Not Identified")
+                is_applicable = bool(has_checkout_interface or (site_online and gateway_status != "Not Identified"))
             elif rid == "PAY_08":
-                is_applicable = bool(site_online or gateway_status != "Not Identified" or payment_qr_embedded)
+                is_applicable = bool(has_page_or_qr_payment_context or payment_qr_embedded)
             elif rid == "PAY_09":
                 is_applicable = bool(gateway_domain and not is_standard_gw_host)
             elif rid == "PAY_10":
@@ -847,13 +955,22 @@ def score_payment_risk(
                     or (
                         gateway_status != "Recognised"
                         and (qr_summary["unreadable_qr_count"] > 0 or qr_summary["unknown_qr_count"] > 0)
-                        and (elems.get("payment_page") or re.search(r"\b(?:scan\s+(?:and|to)\s+pay|pay\s+via\s+qr)\b", combined_claim_text))
+                        and (elems.get("payment_page") or re.search(r"\b(?:scan\s+(?:and|to)\s+pay|pay\s+via\s+qr)\b", page_and_domain_text))
                     )
                 )
             elif rid == "PAY_15":
                 is_applicable = bool(corr_sig.get("prior_payment_identifiers") is not None and (upi_vpas or bank_accounts or crypto_addresses))
             elif rid == "PAY_16":
-                is_applicable = bool(gateway_status != "Recognised" and (site_online or has_artifacts))
+                is_applicable = bool(
+                    gateway_status != "Recognised"
+                    and (
+                        (site_online and has_page_or_qr_payment_context)
+                        or decoded_qrs
+                        or page_or_qr_banks
+                        or page_or_qr_cryptos
+                        or page_or_qr_vpas
+                    )
+                )
 
             if not is_applicable:
                 continue
@@ -867,7 +984,7 @@ def score_payment_risk(
             if rid == "PAY_01" and (has_crypto or gift_card):
                 reason = "Anonymous or hard-to-trace payment rail (cryptocurrency or gift card/voucher) requested."
                 evidence = (
-                    [f"crypto_address={a}" for a in crypto_addresses]
+                    _ev_tag("crypto_address", "crypto_address", crypto_addresses)
                     + (["rail=Cryptocurrency"] if has_crypto else [])
                     + (["rail=Gift Cards/Vouchers"] if gift_card else [])
                 )
@@ -875,46 +992,49 @@ def score_payment_risk(
                 if personal_upi and (is_commercial_or_institutional or is_lookalike or has_victim_loss):
                     finding_status = "confirmed" if personal_upi_conf == "confirmed" else "suspected"
                     reason = "Commercial/institutional claim directs payment to a personal/unverified UPI handle."
-                    evidence = list(pay["personal_upi_evidence"]) + [f"upi_vpa={v}" for v in upi_vpas]
+                    evidence = list(pay["personal_upi_evidence"]) + _ev_tag("upi_vpa", "upi_vpa", upi_vpas)
                 elif bank_accounts and is_commercial_or_institutional and gateway_status != "Recognised":
                     finding_status = "confirmed" if (is_lookalike or has_victim_loss or elems.get("suspicious_claims")) else "suspected"
                     reason = "Direct bank account transfer requested for commercial/institutional claim without verified merchant gateway."
-                    evidence = [f"bank_account=ACC_{a}" for a in bank_accounts] + [f"ifsc={c}" for c in ifsc_codes]
+                    evidence = (
+                        _ev_tag("bank_account", "bank_account", bank_accounts, fmt_fn=lambda a: f"ACC_{a}")
+                        + _ev_tag("ifsc", "ifsc", ifsc_codes)
+                    )
             elif rid == "PAY_03":
                 if flagged_mule_links:
                     reason = "Linked transaction points to an investigator-flagged mule receiver account."
-                    evidence = [f"flagged_mule_account={m}" for m in flagged_mule_links]
+                    evidence = [f"flagged_mule_account={m} [source=complaint_txn]" for m in flagged_mule_links]
                 elif beneficiary_names and is_lookalike:
                     reason = "Payment beneficiary name belongs to an unrelated third party on a lookalike domain."
-                    evidence = [f"beneficiary_name={bn}" for bn in beneficiary_names] + [f"domain={d_low}"]
+                    evidence = [f"beneficiary_name={bn} [source=qr]" for bn in beneficiary_names] + [f"domain={d_low}"]
             elif rid == "PAY_04" and mismatched_vpas and (is_lookalike or is_commercial_or_institutional or elems.get("suspicious_claims")):
                 reason = "Extracted UPI VPA does not match the claimed business or domain identity."
-                evidence = [f"upi_vpa={v}" for v in mismatched_vpas] + [f"claimed_domain={d_low}"]
+                evidence = _ev_tag("upi_vpa", "upi_vpa", mismatched_vpas) + [f"claimed_domain={d_low}"]
             elif rid == "PAY_05":
                 distinct_upis = len(upi_vpas) >= 2 or multi_upi_same_complaint
                 distinct_banks = len(bank_accounts) >= 2
                 distinct_crypto = len(crypto_addresses) >= 2
                 if distinct_upis or distinct_banks or distinct_crypto:
-                    reason = "Multiple distinct payment identifiers detected across the complaint/page."
+                    reason = "Multiple distinct payment identifiers detected across the investigation."
                     evidence = (
-                        [f"upi_vpa={v}" for v in upi_vpas]
-                        + [f"bank_account=ACC_{a}" for a in bank_accounts]
-                        + [f"crypto_address={c}" for c in crypto_addresses]
+                        _ev_tag("upi_vpa", "upi_vpa", upi_vpas)
+                        + _ev_tag("bank_account", "bank_account", bank_accounts, fmt_fn=lambda a: f"ACC_{a}")
+                        + _ev_tag("crypto_address", "crypto_address", crypto_addresses)
                     )
-            elif rid == "PAY_06" and (redirect_payment_domains or (payment_links and has_suspicious_redirect)):
-                reason = "Payment link or checkout redirects to an unrecognised external domain."
-                evidence = [f"redirect_domain={d}" for d in redirect_payment_domains] + [f"payment_link={u}" for u in payment_links[:3]]
-            elif rid == "PAY_07" and gateway_status in ("Unknown", "Requires Verification"):
+            elif rid == "PAY_06" and (redirect_payment_domains or (page_or_qr_payment_links and has_suspicious_redirect)):
+                reason = "Page payment link or checkout redirects to an unrecognised external domain."
+                evidence = [f"redirect_domain={d}" for d in redirect_payment_domains] + _ev_tag("payment_link", "payment_link", page_or_qr_payment_links[:3])
+            elif rid == "PAY_07" and gateway_status in ("Unknown", "Requires Verification") and has_checkout_interface:
                 # CRITICAL: Unknown gateway alone is NEVER counted as confirmed suspicious activity!
                 if card_inputs and (is_lookalike or elems.get("login_form") or not (zone_b.get("final_url") or "").startswith("https://")):
                     finding_status = "confirmed"
-                    reason = "Custom unrecognised checkout collects card/credential details without a recognised payment gateway."
-                    evidence = [f"card_inputs={len(card_inputs)}", "gateway=Unknown"]
+                    reason = "Custom unrecognised page checkout collects card/credential details without a recognised payment gateway."
+                    evidence = [f"card_inputs={len(card_inputs)} [source=page]", "gateway=Unknown"]
                 else:
                     finding_status = "suspected"
-                    reason = "Payment gateway is unrecognised and requires verification (unknown is not treated as confirmed malicious)."
-                    evidence = list(pay["gateway_evidence"]) or ["gateway=Unknown"]
-            elif rid == "PAY_08" and (
+                    reason = "Page payment gateway interface is unrecognised and requires verification (unknown is not treated as confirmed malicious)."
+                    evidence = list(pay["gateway_evidence"]) or ["gateway=Unknown [source=page]"]
+            elif rid == "PAY_08" and has_page_or_qr_payment_context and (
                 blacklist_status in ("Confirmed Blacklisted", "Reported")
                 or is_lookalike
                 or is_gambling
@@ -924,16 +1044,17 @@ def score_payment_risk(
                     f"blacklist_status={blacklist_status}",
                     f"is_lookalike={is_lookalike}",
                     f"prohibited_gambling={is_gambling}",
+                    "page_or_qr_payment_context=True",
                 ]
             elif rid == "PAY_09" and gateway_domain and not is_standard_gw_host and gateway_domain != d_low and not gateway_domain.endswith("." + d_low):
-                reason = f"Payment gateway domain '{gateway_domain}' does not match target domain '{d_low}'."
-                evidence = [f"gateway_domain={gateway_domain}", f"target_domain={d_low}"]
+                reason = f"Page payment gateway domain '{gateway_domain}' does not match target domain '{d_low}'."
+                evidence = [f"gateway_domain={gateway_domain} [source=page]", f"target_domain={d_low}"]
             elif rid == "PAY_10" and external_payment_domains:
-                reason = "Payment form or checkout link is hosted on a separate unrecognised external domain."
-                evidence = [f"external_payment_domain={d}" for d in external_payment_domains]
+                reason = "Page payment form or checkout link is hosted on a separate unrecognised external domain."
+                evidence = [f"external_payment_domain={d} [source=page]" for d in external_payment_domains]
             elif rid == "PAY_11" and has_crypto:
                 reason = "Cryptocurrency transfer (e.g., USDT/BTC/ETH/TRC20) demanded."
-                evidence = [f"crypto_address={c}" for c in crypto_addresses] or ["crypto_keyword_detected=True"]
+                evidence = _ev_tag("crypto_address", "crypto_address", crypto_addresses) or ["crypto_keyword_detected=True"]
             elif rid == "PAY_12" and gift_card:
                 reason = "Gift card or prepaid voucher code payment requested."
                 evidence = ["gift_card_request_detected=True"]
@@ -945,15 +1066,15 @@ def score_payment_risk(
                     ]
                     reason = "Payment QR code lacks verified merchant category/beneficiary metadata."
                     evidence = [
-                        f"qr_type={r['qr_type']}, vpa={r.get('extracted_vpa') or 'none'}"
+                        f"qr_type={r['qr_type']}, vpa={r.get('extracted_vpa') or 'none'} [source=qr]"
                         for r in unverified_pay_qrs
                     ]
                 elif not payment_qr_embedded and (qr_summary["unreadable_qr_count"] > 0 or qr_summary["unknown_qr_count"] > 0):
                     finding_status = "suspected"
                     reason = "QR image on payment page could not be decoded or classified as a verified payment QR; requires verification."
                     evidence = [
-                        f"unreadable_qr_count={qr_summary['unreadable_qr_count']}",
-                        f"unknown_qr_count={qr_summary['unknown_qr_count']}",
+                        f"unreadable_qr_count={qr_summary['unreadable_qr_count']} [source=qr]",
+                        f"unknown_qr_count={qr_summary['unknown_qr_count']} [source=qr]",
                     ]
             elif rid == "PAY_14" and is_commercial_or_institutional and (has_crypto or gift_card or personal_upi_conf == "confirmed"):
                 reason = "Requested payment rail (crypto, gift card, or personal UPI) is inconsistent with claimed business/institution."
@@ -962,15 +1083,22 @@ def score_payment_risk(
                 reason = "Repeated changes in payment identifiers observed across linked complaints/infrastructure."
                 evidence = [f"prior_identifiers={len(corr_sig.get('prior_payment_identifiers') or [])}"]
             elif rid == "PAY_16" and gateway_status != "Recognised":
+                # Strictly page/QR-only check: NEVER use complaint-only VPAs or bank accounts for PAY_16!
                 has_unverified_pay_qr = payment_qr_embedded and qr_summary["qr_verification_status"] != "Verified"
-                has_raw_embedded = bool(bank_accounts or crypto_addresses or gift_card or personal_upi or has_unverified_pay_qr)
+                has_raw_embedded = bool(
+                    page_or_qr_banks
+                    or page_or_qr_cryptos
+                    or page_or_qr_gift_card
+                    or page_or_qr_personal_upi
+                    or has_unverified_pay_qr
+                )
                 if has_raw_embedded:
-                    reason = "Concrete payment instructions embedded directly in page text/QR instead of a recognised payment gateway."
+                    reason = "Concrete payment instructions embedded directly in webpage text or QR code instead of a recognised payment gateway."
                     evidence = (
-                        [f"upi_vpa={v}" for v in upi_vpas]
-                        + [f"bank_account=ACC_{a}" for a in bank_accounts]
-                        + [f"crypto_address={c}" for c in crypto_addresses]
-                        + ([f"payment_qr_count={qr_summary['payment_qr_count']}"] if has_unverified_pay_qr else [])
+                        _ev_tag("upi_vpa", "upi_vpa", page_or_qr_vpas)
+                        + _ev_tag("bank_account", "bank_account", page_or_qr_banks, fmt_fn=lambda a: f"ACC_{a}")
+                        + _ev_tag("crypto_address", "crypto_address", page_or_qr_cryptos)
+                        + ([f"payment_qr_count={qr_summary['payment_qr_count']} [source=qr]"] if has_unverified_pay_qr else [])
                     )
 
             if reason:
@@ -1155,6 +1283,49 @@ def evaluate_dual_risk_in_memory(
     website_type = cls_meta["website_type"]
     fraud_type = cls_meta["fraud_type"]
     confidence = cls_meta["confidence"]
+
+    base_risk_level = risk_level
+    has_cnt01_confirmed = any(f["rule_id"] == "CNT_01" and f["finding_status"] == "confirmed" for f in web_res["confirmed_flags"])
+    has_cnt05_confirmed = any(f["rule_id"] == "CNT_05" and f["finding_status"] == "confirmed" for f in web_res["confirmed_flags"])
+    has_fake_govt_identity = bool(
+        not web_res["is_benign"]
+        and not web_res["is_established_clean"]
+        and has_cnt01_confirmed
+        and (web_res["govt_impersonation_signal"] or website_type == "Fake government website")
+    )
+    has_apk_distribution = bool(
+        web_res["apk_download_detected"]
+        or has_cnt05_confirmed
+        or fraud_type == "Malware/APK-distribution website"
+    )
+    escalation_applied = False
+    escalation_reason = None
+    if has_fake_govt_identity and has_apk_distribution and not blacklist_only_match and risk_level in ("Low", "Medium"):
+        risk_level = "High"
+        escalation_applied = True
+        escalation_reason = (
+            f"Compound severity escalation: confirmed fake government/institutional identity [CNT_01] "
+            f"combined with APK/executable distribution signal raises overall risk from {base_risk_level} "
+            f"(Website {website_risk_pct}% | Payment {payment_risk_pct}%) to High."
+        )
+
+    score_explanation = {
+        "website_formula": f"{web_res['confirmed_weight']:.1f} confirmed weight / {web_res['applicable_weight']:.1f} applicable weight = {website_risk_pct}%",
+        "payment_formula": f"{pay_res['confirmed_weight']:.1f} confirmed weight / {pay_res['applicable_weight']:.1f} applicable weight = {payment_risk_pct}%",
+        "base_risk_level": base_risk_level,
+        "final_risk_level": risk_level,
+        "escalation_applied": escalation_applied,
+        "escalation_reason": escalation_reason,
+        "triggered_website_rules": [
+            {"rule_id": f["rule_id"], "label": f["label"], "weight": f["weight"], "status": f["finding_status"]}
+            for f in web_res["flags"]
+        ],
+        "triggered_payment_rules": [
+            {"rule_id": f["rule_id"], "label": f["label"], "weight": f["weight"], "status": f["finding_status"]}
+            for f in pay_res["flags"]
+        ],
+    }
+
     action_rec = (
         "Monitor"
         if (web_res["is_benign"] or website_type == "Benign/legitimate website")
@@ -1181,6 +1352,7 @@ def evaluate_dual_risk_in_memory(
         "ai_uncertainty_reason": cls_meta["ai_uncertainty_reason"],
         "blacklist_only_match": blacklist_only_match,
         "narrative_fraud_context": extract_narrative_fraud_context(narrative),
+        "score_explanation": score_explanation,
         "action_recommended": action_rec,
         "website_flags_count": web_res["triggered_rules_count"],
         "website_applicable_rules_count": web_res["applicable_rules_count"],
@@ -1302,6 +1474,8 @@ def evaluate_dual_risk(
         "ai_uncertainty_reason": result["ai_uncertainty_reason"],
         "blacklist_only_match": result["blacklist_only_match"],
         "narrative_fraud_context": result["narrative_fraud_context"],
+        "score_explanation": result["score_explanation"],
+        "payment_intel": pay_intel,
         "agent_trace": agent_trace or [],
         "action_recommended": result["action_recommended"],
         "website_flags_count": result["website_flags_count"],

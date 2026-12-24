@@ -95,6 +95,20 @@ def _query_authorised_passive_dns(domain: str) -> Dict[str, Any]:
         return {"available": False, "source": "authorised_passive_dns", "records": []}
 
 
+def _populate_cert_fields(intel: Dict[str, Any], cert: Dict[str, Any], der_cert: Optional[bytes]) -> None:
+    if der_cert:
+        intel["ssl_sha256_fingerprint"] = hashlib.sha256(der_cert).hexdigest()
+    issuer = dict(x[0] for x in cert.get("issuer", []))
+    subject = dict(x[0] for x in cert.get("subject", []))
+    intel["ssl_issuer"] = issuer.get("organizationName") or issuer.get("commonName")
+    intel["ssl_subject"] = subject.get("commonName") or subject.get("organizationName")
+    intel["ssl_valid_from"] = cert.get("notBefore")
+    intel["ssl_valid_to"] = cert.get("notAfter")
+    intel["ssl_serial_number"] = cert.get("serialNumber")
+    san_entries = [v for k, v in cert.get("subjectAltName", []) if k.lower() == "dns"]
+    intel["ssl_san"] = list(dict.fromkeys(san_entries))[:25]
+
+
 def collect_domain_intel(domain: str, response_headers: Dict[str, str], dns_failed: bool = False) -> Dict[str, Any]:
     intel: Dict[str, Any] = {
         "registrar": None,
@@ -127,6 +141,7 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], dns_fail
         "ssl_sha256_fingerprint": None,
         "ssl_san": [],
         "ssl_is_valid": None,
+        "ssl_verification_error": None,
         "ssl_days_remaining": None,
         "historical_dns": {"available": False, "source": None, "records": []},
     }
@@ -220,30 +235,52 @@ def collect_domain_intel(domain: str, response_headers: Dict[str, str], dns_fail
     # 4. SSL Certificate Inspection (pinned to validated public IP to honor SSRF boundary)
     try:
         target = resolve_and_pin_url(f"https://{domain}")
-        ctx = ssl.create_default_context()
-        with ctx.wrap_socket(socket.socket(), server_hostname=domain) as s:
-            s.settimeout(4.0)
-            s.connect((target.pinned_ip, 443))
-            cert = s.getpeercert()
-            der_cert = s.getpeercert(binary_form=True)
+        verified_ok = False
+        cert: Dict[str, Any] = {}
+        der_cert: Optional[bytes] = None
+        try:
+            ctx = ssl.create_default_context()
+            with ctx.wrap_socket(socket.socket(), server_hostname=domain) as s:
+                s.settimeout(4.0)
+                s.connect((target.pinned_ip, 443))
+                cert = s.getpeercert() or {}
+                der_cert = s.getpeercert(binary_form=True)
+                verified_ok = True
+        except ssl.SSLError as verify_exc:
+            intel["ssl_verification_error"] = getattr(verify_exc, "verify_message", None) or str(verify_exc)
+            intel["ssl_is_valid"] = False
+            # Fallback unverified handshake solely to inspect the presented certificate metadata
+            ctx_noverify = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx_noverify.check_hostname = False
+            ctx_noverify.verify_mode = ssl.CERT_NONE
+            with ctx_noverify.wrap_socket(socket.socket(), server_hostname=domain) as s:
+                s.settimeout(4.0)
+                s.connect((target.pinned_ip, 443))
+                der_cert = s.getpeercert(binary_form=True)
             if der_cert:
-                intel["ssl_sha256_fingerprint"] = hashlib.sha256(der_cert).hexdigest()
-            issuer = dict(x[0] for x in cert.get("issuer", []))
-            subject = dict(x[0] for x in cert.get("subject", []))
-            intel["ssl_issuer"] = issuer.get("organizationName") or issuer.get("commonName")
-            intel["ssl_subject"] = subject.get("commonName") or subject.get("organizationName")
-            intel["ssl_valid_from"] = cert.get("notBefore")
-            intel["ssl_valid_to"] = cert.get("notAfter")
-            intel["ssl_serial_number"] = cert.get("serialNumber")
-            san_entries = [v for k, v in cert.get("subjectAltName", []) if k.lower() == "dns"]
-            intel["ssl_san"] = list(dict.fromkeys(san_entries))[:25]
+                import tempfile
+                pem = ssl.DER_cert_to_PEM_cert(der_cert)
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tf:
+                        tf.write(pem)
+                        tmp_path = tf.name
+                    cert = ssl._ssl._test_decode_cert(tmp_path) or {}
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
 
+        if cert or der_cert:
+            _populate_cert_fields(intel, cert, der_cert)
             dt_from = _parse_ssl_time(intel["ssl_valid_from"])
             dt_to = _parse_ssl_time(intel["ssl_valid_to"])
             now_utc = datetime.now(timezone.utc)
             if dt_to is not None:
                 intel["ssl_days_remaining"] = (dt_to - now_utc).days
-                intel["ssl_is_valid"] = (dt_from is None or dt_from <= now_utc) and (now_utc <= dt_to)
+                dates_ok = (dt_from is None or dt_from <= now_utc) and (now_utc <= dt_to)
+                intel["ssl_is_valid"] = bool(verified_ok and dates_ok)
+            elif not verified_ok:
+                intel["ssl_is_valid"] = False
     except Exception:
         pass
 

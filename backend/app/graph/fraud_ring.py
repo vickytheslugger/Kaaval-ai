@@ -5,7 +5,11 @@ from urllib.parse import urlparse
 import networkx as nx
 
 from backend.app.agents.correlator import PUBLIC_DNS_PROVIDERS, check_typosquat
-from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
+from backend.app.agents.platforms import (
+    SOCIAL_PLATFORM_DOMAINS,
+    is_non_correlatable_domain,
+    is_social_platform_domain,
+)
 from backend.app.db.connection import get_db_conn
 
 GENERIC_REGISTRAR_MARKERS = (
@@ -164,7 +168,7 @@ def build_fraud_ring_graph(
         cid = ind["ncrp_complaint_id"]
         itype = ind["indicator_type"]
         val = ind["norm_val"]
-        if itype == "domain" and is_social_platform_domain(val):
+        if itype == "domain" and (is_social_platform_domain(val) or is_non_correlatable_domain(val)):
             continue
 
         c_node = f"complaint:{cid}"
@@ -194,7 +198,7 @@ def build_fraud_ring_graph(
     all_reported_domains: List[str] = sorted(domain_complaints.keys())
     for row in domain_intel_rows:
         dom = row["domain"]
-        if is_social_platform_domain(dom):
+        if is_social_platform_domain(dom) or is_non_correlatable_domain(dom):
             continue
         d_node = f"domain:{dom}"
         if d_node not in G:
@@ -248,7 +252,7 @@ def build_fraud_ring_graph(
             if not u:
                 continue
             r_host = (urlparse(u).hostname or "").lower().removeprefix("www.")
-            if r_host and r_host != dom and "." in r_host and not is_social_platform_domain(r_host):
+            if r_host and r_host != dom and "." in r_host and not is_social_platform_domain(r_host) and not is_non_correlatable_domain(r_host):
                 r_node = f"domain:{r_host}"
                 _add_typed_node(G, r_node, "domain", r_host)
                 _add_typed_edge(G, d_node, r_node, "REDIRECTS_TO_DOMAIN")

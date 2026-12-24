@@ -789,85 +789,147 @@ def extract_payment_intelligence(
 
     page_text = _deobfuscate_urls(visible_text or "")
     clean_narrative = _deobfuscate_urls(narrative or "")
-    combined_page_and_qr = " ".join([
-        page_text,
-        " ".join(r.get("raw_payload") or "" for r in qr_summary["records"]),
-    ])
+    qr_raw_text = " ".join(r.get("raw_payload") or "" for r in qr_summary["records"])
+    page_all_html_text = " ".join([page_text, " ".join(form_actions + href_urls)])
+    combined_page_and_qr = " ".join([page_text, qr_raw_text])
     combined_all_text = " ".join([combined_page_and_qr, clean_narrative])
     low_page = page_text.lower()
+    low_page_qr = combined_page_and_qr.lower()
     low_all = combined_all_text.lower()
 
-    # Extract & deduplicate identifiers
-    page_vpas, page_vpa_raw_cnt = _extract_vpas_from_text(combined_page_and_qr)
+    # Extract & deduplicate identifiers separately by provenance source: 'qr', 'page', 'complaint'
+    qr_vpas = list(dict.fromkeys(v.lower() for v in qr_summary["extracted_vpas"]))
+    page_vpas, page_vpa_raw_cnt = _extract_vpas_from_text(page_all_html_text)
     narr_vpas, narr_vpa_raw_cnt = _extract_vpas_from_text(clean_narrative)
-    qr_vpas = qr_summary["extracted_vpas"]
-    all_vpas = list(dict.fromkeys(qr_vpas + page_vpas + narr_vpas))
+    all_vpas = list(dict.fromkeys([v.lower() for v in (qr_vpas + page_vpas + narr_vpas)]))
     vpa_raw_occurrences = len(qr_vpas) + page_vpa_raw_cnt + narr_vpa_raw_cnt
 
-    bank_accounts, ifsc_codes, bank_raw_cnt = _extract_bank_accounts(combined_all_text)
-    crypto_addresses, crypto_raw_cnt = _extract_crypto_addresses(combined_all_text)
+    qr_banks, qr_ifscs, qr_bank_raw_cnt = _extract_bank_accounts(qr_raw_text)
+    page_banks, page_ifscs, page_bank_raw_cnt = _extract_bank_accounts(page_all_html_text)
+    narr_banks, narr_ifscs, narr_bank_raw_cnt = _extract_bank_accounts(clean_narrative)
+    bank_accounts = list(dict.fromkeys(qr_banks + page_banks + narr_banks))
+    ifsc_codes = list(dict.fromkeys(qr_ifscs + page_ifscs + narr_ifscs))
+    bank_raw_cnt = qr_bank_raw_cnt + page_bank_raw_cnt + narr_bank_raw_cnt
 
-    # Payment links (from hrefs, forms, QR URLs, and text)
-    all_urls = list(dict.fromkeys(
-        script_urls + iframe_urls + form_actions + href_urls
-        + [r["extracted_url"] for r in qr_summary["records"] if r.get("extracted_url")]
-        + (redirect_chain or [])
-    ))
-    raw_payment_links: List[str] = []
-    for u in all_urls:
-        u_low = u.lower()
-        host = _apex_host(u)
-        is_gw_link = any(
-            any(_domain_matches(host, gd) for gd in spec["domains"])
-            for spec in RECOGNISED_PAYMENT_GATEWAYS.values()
-        )
-        if (
-            u_low.startswith("upi://")
-            or is_gw_link
-            or re.search(r"/(?:pay|payment|checkout|upi|billing|deposit)(?:[/?#_-]|$)", u_low)
-        ):
-            raw_payment_links.append(u)
-    for m in re.finditer(r"(?:https?://[^\s,;|\"'<>()]+|upi://[^\s,;|\"'<>()]+)", combined_all_text, re.IGNORECASE):
-        u = m.group(0).rstrip(".,;)")
-        u_low = u.lower()
-        host = _apex_host(u)
-        is_gw_link = any(
-            any(_domain_matches(host, gd) for gd in spec["domains"])
-            for spec in RECOGNISED_PAYMENT_GATEWAYS.values()
-        )
-        if u_low.startswith("upi://") or is_gw_link or re.search(r"/(?:pay|payment|checkout|deposit)", u_low):
-            raw_payment_links.append(u)
-    payment_links = list(dict.fromkeys(raw_payment_links))
+    qr_cryptos, qr_crypto_raw_cnt = _extract_crypto_addresses(qr_raw_text)
+    page_cryptos, page_crypto_raw_cnt = _extract_crypto_addresses(page_all_html_text)
+    narr_cryptos, narr_crypto_raw_cnt = _extract_crypto_addresses(clean_narrative)
+    crypto_addresses = list(dict.fromkeys(qr_cryptos + page_cryptos + narr_cryptos))
+    crypto_raw_cnt = qr_crypto_raw_cnt + page_crypto_raw_cnt + narr_crypto_raw_cnt
 
-    # Detect individual payment rails
-    is_crypto = bool(
-        crypto_addresses
+    # Payment links separated into page/QR links vs complaint-only links
+    qr_pay_urls = [r["extracted_url"] for r in qr_summary["records"] if r.get("extracted_url")]
+    page_dom_urls = list(dict.fromkeys(script_urls + iframe_urls + form_actions + href_urls + (redirect_chain or [])))
+    page_payment_links: List[str] = []
+    complaint_payment_links: List[str] = []
+
+    def _collect_pay_links(candidate_urls: List[str], dest: List[str]) -> None:
+        for u in candidate_urls:
+            u_clean = u.strip()
+            u_low = u_clean.lower()
+            host = _apex_host(u_clean)
+            is_gw_link = any(
+                any(_domain_matches(host, gd) for gd in spec["domains"])
+                for spec in RECOGNISED_PAYMENT_GATEWAYS.values()
+            )
+            if (
+                u_low.startswith("upi://")
+                or is_gw_link
+                or re.search(r"/(?:pay|payment|checkout|upi|billing|deposit)(?:[/?#_-]|$)", u_low)
+            ):
+                dest.append(u_clean)
+
+    _collect_pay_links(page_dom_urls, page_payment_links)
+    for m in re.finditer(r"(?:https?://[^\s,;|\"'<>()]+|upi://[^\s,;|\"'<>()]+)", page_text, re.IGNORECASE):
+        _collect_pay_links([m.group(0).rstrip(".,;)")], page_payment_links)
+    qr_payment_links: List[str] = []
+    _collect_pay_links(qr_pay_urls, qr_payment_links)
+    for m in re.finditer(r"(?:https?://[^\s,;|\"'<>()]+|upi://[^\s,;|\"'<>()]+)", clean_narrative, re.IGNORECASE):
+        _collect_pay_links([m.group(0).rstrip(".,;)")], complaint_payment_links)
+
+    page_payment_links = list(dict.fromkeys(page_payment_links))
+    qr_payment_links = list(dict.fromkeys(qr_payment_links))
+    complaint_payment_links = list(dict.fromkeys(complaint_payment_links))
+    payment_links = list(dict.fromkeys(qr_payment_links + page_payment_links + complaint_payment_links))
+    page_all_urls = list(dict.fromkeys(page_dom_urls + qr_pay_urls + page_payment_links))
+
+    # Build provenance-labeled indicator index: each indicator knows whether it came from 'complaint', 'page', and/or 'qr'
+    labeled_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    def _tag_source(ind_type: str, values: List[str], src: str) -> None:
+        for v in values:
+            val_s = str(v or "").strip()
+            if not val_s:
+                continue
+            key = (ind_type, val_s.lower())
+            if key not in labeled_map:
+                labeled_map[key] = {"type": ind_type, "value": val_s, "sources": [src]}
+            elif src not in labeled_map[key]["sources"]:
+                labeled_map[key]["sources"].append(src)
+
+    _tag_source("upi_vpa", qr_vpas, "qr")
+    _tag_source("upi_vpa", page_vpas, "page")
+    _tag_source("upi_vpa", narr_vpas, "complaint")
+    _tag_source("bank_account", qr_banks, "qr")
+    _tag_source("bank_account", page_banks, "page")
+    _tag_source("bank_account", narr_banks, "complaint")
+    _tag_source("ifsc", qr_ifscs, "qr")
+    _tag_source("ifsc", page_ifscs, "page")
+    _tag_source("ifsc", narr_ifscs, "complaint")
+    _tag_source("crypto_address", qr_cryptos, "qr")
+    _tag_source("crypto_address", page_cryptos, "page")
+    _tag_source("crypto_address", narr_cryptos, "complaint")
+    _tag_source("payment_link", qr_payment_links, "qr")
+    _tag_source("payment_link", page_payment_links, "page")
+    _tag_source("payment_link", complaint_payment_links, "complaint")
+
+    labeled_indicators = list(labeled_map.values())
+    indicators_by_source = {
+        "qr": [item for item in labeled_indicators if "qr" in item["sources"]],
+        "page": [item for item in labeled_indicators if "page" in item["sources"]],
+        "complaint": [item for item in labeled_indicators if "complaint" in item["sources"]],
+    }
+    page_or_qr_vpas = list(dict.fromkeys([v.lower() for v in (qr_vpas + page_vpas)]))
+    page_or_qr_banks = list(dict.fromkeys(qr_banks + page_banks))
+    page_or_qr_ifscs = list(dict.fromkeys(qr_ifscs + page_ifscs))
+    page_or_qr_cryptos = list(dict.fromkeys(qr_cryptos + page_cryptos))
+    page_or_qr_payment_links = list(dict.fromkeys(qr_payment_links + page_payment_links))
+
+    # Detect individual payment rails (full context vs strictly page/QR context)
+    _crypto_kw_pat = r"\b(?:usdt|trc20|erc20|bep20|bitcoin|btc|ethereum|eth|solana|binance\s+pay|crypto(?:currency)?|metamask|trust\s+wallet|wallet\s+address|tether)\b"
+    _gift_kw_pat = r"\b(?:gift\s+card|gift\s+voucher|e-?gift|redeem\s+code|voucher\s+code|google\s+play\s+(?:gift\s+)?card|amazon\s+(?:pay\s+)?(?:gift\s+)?card|steam\s+card|itunes\s+card|apple\s+gift\s+card)\b"
+    page_or_qr_has_crypto = bool(
+        page_or_qr_cryptos
         or any(r["qr_type"] == "Other Payment QR" and "crypto" in r["reason"].lower() for r in qr_summary["records"])
-        or re.search(r"\b(?:usdt|trc20|erc20|bep20|bitcoin|btc|ethereum|eth|solana|binance\s+pay|crypto(?:currency)?|metamask|trust\s+wallet|wallet\s+address|tether)\b", low_all)
+        or re.search(_crypto_kw_pat, low_page_qr)
     )
-    is_gift = bool(
-        re.search(
-            r"\b(?:gift\s+card|gift\s+voucher|e-?gift|redeem\s+code|voucher\s+code|google\s+play\s+(?:gift\s+)?card|amazon\s+(?:pay\s+)?(?:gift\s+)?card|steam\s+card|itunes\s+card|apple\s+gift\s+card)\b",
-            low_all,
-        )
-    )
+    page_or_qr_gift_card = bool(re.search(_gift_kw_pat, low_page_qr))
+    is_crypto = bool(page_or_qr_has_crypto or crypto_addresses or re.search(_crypto_kw_pat, low_all))
+    is_gift = bool(page_or_qr_gift_card or re.search(_gift_kw_pat, low_all))
     has_imps_neft_rtgs = bool(re.search(r"\b(?:imps|neft|rtgs)\b", low_all))
     has_bank_transfer = bool(
         bank_accounts
         or ifsc_codes
         or re.search(r"\b(?:bank\s+transfer|wire\s+transfer|account\s+number|a/c\s*no|beneficiary\s+account|iban|swift\s+code)\b", low_all)
     )
-    has_cards = bool(
+    page_has_cards = bool(
         card_inputs
+        or re.search(
+            r"\b(?:credit\s+card|debit\s+card|card\s+number|card\s+details|rupay|mastercard|visa\s+card|american\s+express|amex|maestro|cvv|cvc|cardholder)\b",
+            low_page_qr,
+        )
+    )
+    has_cards = bool(
+        page_has_cards
         or re.search(
             r"\b(?:credit\s+card|debit\s+card|card\s+number|card\s+details|rupay|mastercard|visa\s+card|american\s+express|amex|maestro|cvv|cvc|cardholder)\b",
             low_all,
         )
     )
-    has_net_banking = bool(
-        re.search(r"\b(?:net\s*banking|internet\s+banking|online\s+banking|e-?banking)\b", low_all)
-    )
+    page_has_net_banking = bool(re.search(r"\b(?:net\s*banking|internet\s+banking|online\s+banking|e-?banking)\b", low_page_qr))
+    has_net_banking = bool(page_has_net_banking or re.search(r"\b(?:net\s*banking|internet\s+banking|online\s+banking|e-?banking)\b", low_all))
     detected_wallets: List[str] = []
+    page_wallets: List[str] = []
     wallet_patterns = [
         ("Paytm Wallet", r"\bpaytm\s+wallet\b"),
         ("PhonePe Wallet", r"\bphonepe\s+wallet\b"),
@@ -883,40 +945,61 @@ def extract_payment_intelligence(
     for w_label, w_pat in wallet_patterns:
         if re.search(w_pat, low_all):
             detected_wallets.append(w_label)
+        if re.search(w_pat, low_page_qr):
+            page_wallets.append(w_label)
 
     has_upi_qr = qr_summary["upi_qr_count"] > 0
     has_other_payment_qr = qr_summary["other_payment_qr_count"] > 0
     has_payment_qr = has_upi_qr or has_other_payment_qr
     upi_text_re = r"\b(?:upi|vpa|bhim|gpay|google\s+pay|phonepe\s+(?:upi|qr|app|id|vpa)|paytm\s+(?:upi|qr|vpa)|upi\s+id|collect\s+request)\b"
     has_upi_text = bool(
-        re.search(upi_text_re, combined_page_and_qr.lower())
+        re.search(upi_text_re, low_page_qr)
         or (not has_cards and not has_net_banking and re.search(upi_text_re, clean_narrative.lower()))
     )
     # UPI is ONLY detected when UPI QR, valid extracted VPA, or explicit UPI text exists — NEVER from non-UPI/unreadable QRs!
     has_upi = bool(has_upi_qr or all_vpas or has_upi_text)
+    has_page_upi = bool(has_upi_qr or page_or_qr_vpas or re.search(upi_text_re, low_page_qr))
 
     has_payment_links = bool(
         payment_links
         or re.search(r"\b(?:payment\s+link|pay\s+link|click\s+(?:here\s+)?to\s+pay)\b", low_all)
     )
+    has_page_payment_links = bool(
+        page_or_qr_payment_links
+        or re.search(r"\b(?:payment\s+link|pay\s+link|click\s+(?:here\s+)?to\s+pay)\b", low_page_qr)
+    )
 
-    # Checkout/gateway interface indicator (used to distinguish Unknown gateway vs No payment context)
+    # Checkout/gateway interface indicator on PAGE ONLY (never inferred from complaint text!)
     has_checkout_interface = bool(
         elems.get("payment_page")
         or card_inputs
-        or form_actions and any(re.search(r"(?:pay|checkout|billing|order)", fa, re.IGNORECASE) for fa in form_actions)
-        or has_cards
-        or has_net_banking
-        or detected_wallets
-        or has_payment_links
-        or re.search(r"\b(?:payment\s+gateway|checkout|pay\s+now|proceed\s+to\s+pay|payment\s+method|select\s+payment)\b", low_page)
+        or (form_actions and any(re.search(r"(?:pay|checkout|billing|order)", fa, re.IGNORECASE) for fa in form_actions))
+        or page_has_cards
+        or page_has_net_banking
+        or page_wallets
+        or has_page_payment_links
+        or re.search(r"\b(?:payment\s+gateway|checkout|pay\s+now|proceed\s+to\s+pay|payment\s+method|select\s+payment)\b", low_page_qr)
     )
 
     gw_info = _detect_payment_gateway(
         domain=domain,
         combined_text=combined_page_and_qr,
-        all_urls=all_urls,
+        all_urls=page_all_urls,
         has_checkout_interface=has_checkout_interface,
+    )
+
+    has_page_or_qr_payment_context = bool(
+        has_page_upi
+        or has_payment_qr
+        or page_or_qr_banks
+        or page_or_qr_ifscs
+        or page_or_qr_has_crypto
+        or page_or_qr_gift_card
+        or page_has_cards
+        or page_has_net_banking
+        or page_wallets
+        or has_checkout_interface
+        or gw_info["gateway_status"] == "Recognised"
     )
 
     # Canonical payment modes list (covering all 11 required categories)
@@ -963,6 +1046,7 @@ def extract_payment_intelligence(
     personal_upi = False
     personal_upi_confidence = "none"
     personal_upi_evidence: List[str] = []
+    page_or_qr_personal_upi = False
 
     d_low = _apex_host(domain)
     brand_stem = d_low.split(".")[0].replace("-", "")
@@ -975,9 +1059,10 @@ def extract_payment_intelligence(
                 local = vpa.split("@", 1)[0]
                 if not (brand_stem and len(brand_stem) >= 3 and brand_stem in local.replace(".", "").replace("_", "")):
                     personal_upi = True
+                    page_or_qr_personal_upi = True
                     personal_upi_confidence = "confirmed"
                     personal_upi_evidence.append(
-                        f"UPI QR VPA '{vpa}' lacks merchant category code (mc) or verified merchant attributes."
+                        f"UPI QR VPA '{vpa}' [source=qr] lacks merchant category code (mc) or verified merchant attributes."
                     )
 
     if not personal_upi and all_vpas:
@@ -985,18 +1070,26 @@ def extract_payment_intelligence(
             local, handle = vpa.split("@", 1)
             is_merchant_pfx = any(local.startswith(pfx) for pfx in MERCHANT_VPA_PREFIXES)
             matches_domain = bool(brand_stem and len(brand_stem) >= 3 and brand_stem in local.replace(".", "").replace("_", ""))
+            v_srcs = labeled_map.get(("upi_vpa", vpa.lower()), {}).get("sources", [])
+            src_tag = "+".join(v_srcs) if v_srcs else "unknown"
+            in_page_or_qr = any(s in ("page", "qr") for s in v_srcs)
             if not is_merchant_pfx and not matches_domain:
                 if re.fullmatch(r"[6-9]\d{9}", local):
                     personal_upi = True
+                    if in_page_or_qr:
+                        page_or_qr_personal_upi = True
                     personal_upi_confidence = "confirmed"
                     personal_upi_evidence.append(
-                        f"Mobile-number personal UPI VPA '{vpa}' extracted without merchant registration."
+                        f"Mobile-number personal UPI VPA '{vpa}' [source={src_tag}] extracted without merchant registration."
                     )
                 elif handle in KNOWN_UPI_PSP_HANDLES:
                     personal_upi = True
-                    personal_upi_confidence = "suspected"
+                    if in_page_or_qr:
+                        page_or_qr_personal_upi = True
+                    if personal_upi_confidence != "confirmed":
+                        personal_upi_confidence = "suspected"
                     personal_upi_evidence.append(
-                        f"Extracted UPI VPA '{vpa}' appears unrelated to domain '{d_low}' and lacks merchant verification."
+                        f"Extracted UPI VPA '{vpa}' [source={src_tag}] appears unrelated to domain '{d_low}' and lacks merchant verification."
                     )
 
     # Beneficiary visibility & names
@@ -1010,9 +1103,9 @@ def extract_payment_intelligence(
         or (gw_info["gateway_status"] == "Recognised" and has_payment_context)
     )
 
-    # External payment form / link domains (for PAY_06 / PAY_09 / PAY_10)
+    # External payment form / link domains (ONLY from page DOM / QR — never complaint narrative URLs)
     external_payment_domains: List[str] = []
-    for u in payment_links + form_actions + iframe_urls:
+    for u in page_or_qr_payment_links + form_actions + iframe_urls:
         u_clean = u.strip()
         if "://" in u_clean and not u_clean.lower().startswith(("http://", "https://")):
             continue
@@ -1069,6 +1162,8 @@ def extract_payment_intelligence(
 
     return {
         "has_payment_context": has_payment_context,
+        "has_page_or_qr_payment_context": has_page_or_qr_payment_context,
+        "has_checkout_interface": has_checkout_interface,
         "payment_data_status": payment_data_status,
         "modes": modes,
         "gateway": gw_info["gateway"],
@@ -1076,11 +1171,14 @@ def extract_payment_intelligence(
         "gateway_domain": gw_info["gateway_domain"],
         "gateway_evidence": gw_info["evidence"],
         "personal_upi": personal_upi,
+        "page_or_qr_personal_upi": page_or_qr_personal_upi,
         "personal_upi_confidence": personal_upi_confidence,
         "personal_upi_evidence": personal_upi_evidence,
         "crypto_only": crypto_only,
         "has_crypto": is_crypto,
+        "page_or_qr_has_crypto": page_or_qr_has_crypto,
         "gift_card": is_gift,
+        "page_or_qr_gift_card": page_or_qr_gift_card,
         "qr_embedded": qr_summary["total_qrs"] > 0,
         "payment_qr_embedded": has_payment_qr,
         "qr_verification_status": qr_summary["qr_verification_status"],
@@ -1092,6 +1190,15 @@ def extract_payment_intelligence(
         "redirect_payment_domains": redirect_payment_domains,
         "flagged_mule_links": list(dict.fromkeys(flagged_mule_links or [])),
         "repeated_identifier_changes": identifier_rotated,
+        "labeled_indicators": labeled_indicators,
+        "indicators_by_source": indicators_by_source,
+        "page_or_qr_identifiers": {
+            "upi_vpas": page_or_qr_vpas,
+            "bank_accounts": page_or_qr_banks,
+            "ifsc_codes": page_or_qr_ifscs,
+            "crypto_addresses": page_or_qr_cryptos,
+            "payment_links": page_or_qr_payment_links,
+        },
         "identifiers": {
             "upi_vpas": all_vpas,
             "bank_accounts": bank_accounts,

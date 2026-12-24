@@ -16,7 +16,7 @@ from backend.app.agents.extractor import (
     detect_narrative_language,
     extract_indicators_with_metadata,
 )
-from backend.app.agents.platforms import is_social_platform_domain
+from backend.app.agents.platforms import is_non_correlatable_domain, is_social_platform_domain
 from backend.app.agents.zone_b_client import fetch_zone_b_raw, save_zone_b_evidence
 from backend.app.monitoring.domain_monitor import record_initial_monitoring_snapshot
 from backend.app.scoring.payment_intel import extract_payment_intelligence
@@ -287,7 +287,7 @@ def _discover_related_domains(
         h = _norm_host(raw_dom_or_url)
         if not h or "." not in h or h in visited or h in seen_cand:
             return
-        if is_social_platform_domain(h) or is_trusted_official_domain(h) or _is_benign_infra_host(h):
+        if is_non_correlatable_domain(h) or _is_benign_infra_host(h):
             return
         seen_cand.add(h)
         u = raw_dom_or_url.strip() if "://" in str(raw_dom_or_url or "") else f"https://{h}"
@@ -1202,7 +1202,7 @@ def investigate_related_domain_node(state: InvestigationState) -> InvestigationS
     discovered_hops: List[Dict[str, Any]] = []
     for u in list(persisted_rel.get("redirect_chain") or []) + ([persisted_rel.get("final_url")] if persisted_rel.get("final_url") else []):
         nh = _norm_host(str(u))
-        if nh and "." in nh and nh not in visited_set and not is_social_platform_domain(nh) and not is_trusted_official_domain(nh):
+        if nh and "." in nh and nh not in visited_set and not is_non_correlatable_domain(nh) and not _is_benign_infra_host(nh):
             if not any(h["domain"] == nh for h in discovered_hops):
                 discovered_hops.append({"domain": nh, "url": str(u), "source": f"hop_from:{rel_dom}", "depth": rel_depth + 1})
 
@@ -1361,6 +1361,9 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
             "ai_uncertainty": assessment.get("ai_uncertainty"),
             "ai_fallback_used": assessment.get("ai_fallback_used"),
             "blacklist_only_match": assessment.get("blacklist_only_match"),
+            "score_explanation": assessment.get("score_explanation") or {},
+            "payment_labeled_indicators": (assessment.get("payment_intel") or {}).get("labeled_indicators") or [],
+            "payment_indicators_by_source": (assessment.get("payment_intel") or {}).get("indicators_by_source") or {},
             "action_recommended": assessment["action_recommended"],
             "evidence_gather_attempts": state.get("evidence_gather_attempts", 0),
             "deep_payment_attempts": state.get("deep_payment_attempts", 0),

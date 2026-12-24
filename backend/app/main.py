@@ -2068,6 +2068,17 @@ def get_assessment_detail(
                 data["decision_log"] = last_details.get("decision_log") or []
             data["related_domain_investigations"] = last_details.get("related_domain_investigations") or []
             data["deep_payment_analysis"] = last_details.get("deep_payment_analysis") or {}
+            data["score_explanation"] = last_details.get("score_explanation") or {}
+            data["payment_labeled_indicators"] = (
+                last_details.get("payment_labeled_indicators")
+                or (data.get("payment_findings") or {}).get("labeled_indicators")
+                or []
+            )
+            data["payment_indicators_by_source"] = (
+                last_details.get("payment_indicators_by_source")
+                or (data.get("payment_findings") or {}).get("indicators_by_source")
+                or {}
+            )
             linked_inds = []
             if data.get("complaint_uuid"):
                 cur.execute(

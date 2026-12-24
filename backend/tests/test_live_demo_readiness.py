@@ -303,6 +303,271 @@ class TestLiveDemoReadiness(unittest.TestCase):
             self.assertEqual(job_data["status"], "completed", msg=str(job_data))
             self.assertIn("Local Ollama unavailable — used deterministic fallback", job_data["warnings"])
 
+    def test_public_suffixes_and_official_gov_never_correlated_or_related(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app.agents.correlator import correlate_indicator, correlate_infrastructure_and_redirects
+        from backend.app.agents.platforms import (
+            is_non_correlatable_domain,
+            is_official_government_domain,
+            is_public_suffix_or_hosting_apex,
+        )
+
+        for suffix in ("gov.in", "nic.in", "co.in", "duckdns.org"):
+            self.assertTrue(is_public_suffix_or_hosting_apex(suffix))
+            self.assertTrue(is_non_correlatable_domain(suffix))
+
+        for gov_dom in ("parivahan.gov.in", "tnpolice.gov.in", "uidai.gov.in"):
+            self.assertTrue(is_official_government_domain(gov_dom))
+            self.assertTrue(is_non_correlatable_domain(gov_dom))
+            self.assertFalse(check_typosquat(gov_dom)["is_lookalike"])
+
+        # Subdomains under dynamic DNS must still be investigable targets
+        self.assertFalse(is_public_suffix_or_hosting_apex("fake-challan.duckdns.org"))
+        self.assertFalse(is_non_correlatable_domain("fake-challan.duckdns.org"))
+
+        # Extractor never emits bare public suffixes as domain indicators
+        ext_items, _ = extract_indicators_with_metadata(
+            "Links https://gov.in https://nic.in https://co.in https://duckdns.org "
+            "and real suspect https://fake-challan.duckdns.org/pay",
+            "",
+            use_llm=False,
+        )
+        doms = {i["normalized_value"] for i in ext_items if i["indicator_type"] == "domain"}
+        self.assertEqual(doms, {"fake-challan.duckdns.org"})
+
+        # Related-domain discovery never queues gov.in, nic.in, co.in, duckdns.org, or parivahan.gov.in
+        rel = _discover_related_domains(
+            primary_domain="fake-challan.duckdns.org",
+            zone_b={
+                "redirect_chain": ["https://gov.in", "https://parivahan.gov.in"],
+                "visible_text": "Official portal https://gov.in https://nic.in https://co.in https://duckdns.org https://next-hop.top",
+                "detected_elements": {},
+            },
+            infra_corr={"shared_ip_domains": ["gov.in", "parivahan.gov.in", "peer-scam.xyz"]},
+            narrative="test",
+            visited_domains=[],
+            base_depth=0,
+        )
+        rel_doms = {c["domain"] for c in rel}
+        self.assertEqual(rel_doms, {"next-hop.top", "peer-scam.xyz"})
+
+        # Correlator never correlates public suffixes or official gov domains
+        mock_conn = MagicMock()
+        self.assertEqual(correlate_indicator(mock_conn, "domain", "gov.in")["correlation_status"], "Excluded Public Suffix")
+        self.assertEqual(correlate_indicator(mock_conn, "domain", "duckdns.org")["correlation_status"], "Excluded Public Suffix")
+        self.assertEqual(correlate_indicator(mock_conn, "domain", "parivahan.gov.in")["correlation_status"], "Whitelisted or Benign")
+        infra = correlate_infrastructure_and_redirects(mock_conn, "parivahan.gov.in", {"ip": "1.2.3.4"})
+        self.assertEqual(infra["shared_ip_domains"], [])
+
+    def test_recent_registration_requires_real_date_and_dynamic_dns_scored_separately(self) -> None:
+        from backend.app.scoring.risk_engine import load_rules, score_website_risk
+
+        rules = load_rules()
+        # No registration date on dynamic DNS host -> DOM_01 must NOT trigger; DOM_06 MUST trigger
+        res_dyn = score_website_risk(
+            domain="traffic-fine01.duckdns.org",
+            narrative="Victim lost Rs 5000 on dynamic DNS portal.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://traffic-fine01.duckdns.org",
+                "final_url": "https://traffic-fine01.duckdns.org",
+                "domain_intel": {"domain_age_days": None, "creation_date": None, "ssl_is_valid": True},
+                "detected_elements": {},
+            },
+            corr_sig={},
+            rules=rules,
+        )
+        dyn_ids = {f["rule_id"] for f in res_dyn["flags"]}
+        self.assertNotIn("DOM_01", dyn_ids)
+        self.assertIn("DOM_06", dyn_ids)
+
+        # Real registration age < 90 days -> DOM_01 triggers cleanly
+        res_aged = score_website_risk(
+            domain="brand-new-portal.top",
+            narrative="Newly created domain.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://brand-new-portal.top",
+                "final_url": "https://brand-new-portal.top",
+                "domain_intel": {"domain_age_days": 7, "creation_date": "2026-12-17"},
+                "detected_elements": {},
+            },
+            corr_sig={},
+            rules=rules,
+        )
+        self.assertIn("DOM_01", {f["rule_id"] for f in res_aged["flags"]})
+
+    def test_payment_indicators_labeled_by_source_and_page_rules_exclude_complaint_only(self) -> None:
+        from backend.app.scoring.payment_intel import extract_payment_intelligence
+        from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules
+
+        rules = load_rules()
+        pay = extract_payment_intelligence(
+            domain="fake-app-lure.ddns.net",
+            visible_text="Official Transport App Download APK now.",
+            elems={"login_form": False, "payment_page": False},
+            decoded_qrs=["upi://pay?pa=qrcollect@ybl&pn=Verify"],
+            narrative="Victim transferred Rs 18500 to echallan.fee@okaxis and bank account 401900887766 IFSC ICIC0000009.",
+        )
+        by_val = {(x["type"], x["value"]): x["sources"] for x in pay["labeled_indicators"]}
+        self.assertEqual(by_val[("upi_vpa", "qrcollect@ybl")], ["qr"])
+        self.assertEqual(by_val[("upi_vpa", "echallan.fee@okaxis")], ["complaint"])
+        self.assertEqual(by_val[("bank_account", "401900887766")], ["complaint"])
+        self.assertEqual(by_val[("ifsc", "ICIC0000009")], ["complaint"])
+
+        # Now test live APK page with ZERO payment elements/QRs on the page, VPAs ONLY in complaint
+        res = evaluate_dual_risk_in_memory(
+            domain="fake-app-lure.ddns.net",
+            narrative="Paid Rs 18500 to echallan.fee@okaxis and challan2@ybl and bank account 401900887766 IFSC ICIC0000009.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://fake-app-lure.ddns.net",
+                "final_url": "https://fake-app-lure.ddns.net",
+                "page_title": "App Download",
+                "visible_text": "Download APK for transport services.",
+                "detected_elements": {"login_form": False, "payment_page": False},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": None},
+            },
+            rules=rules,
+            use_llm=False,
+        )
+        pay_ids = {f["rule_id"] for f in res["payment_red_flags"]}
+        # Page-based payment rules MUST NOT fire on complaint-only identifiers
+        for page_rule in ("PAY_06", "PAY_07", "PAY_08", "PAY_09", "PAY_10", "PAY_13", "PAY_16"):
+            self.assertNotIn(page_rule, pay_ids, msg=f"Page rule {page_rule} used complaint-only data")
+        # Complaint-derived flags still carry explicit [source=complaint] provenance
+        all_ev = " ".join(ev for f in res["payment_red_flags"] for ev in f.get("evidence", []))
+        self.assertIn("[source=complaint]", all_ev)
+
+    def test_fake_gov_identity_plus_apk_download_ranks_high_with_explanation(self) -> None:
+        from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules
+
+        res = evaluate_dual_risk_in_memory(
+            domain="challan-verify09.ddns.net",
+            narrative="Fake government traffic challan portal led to Rs 18500 debit via challan.pay@okaxis.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://challan-verify09.ddns.net",
+                "final_url": "https://challan-verify09.ddns.net/",
+                "page_title": "e-Challan National Informatics Centre",
+                "visible_text": "National Informatics Centre Government App. Download APK to pay e-Challan fine.",
+                "detected_elements": {"login_form": False, "payment_page": False, "suspicious_claims": True},
+                "decoded_qr_payloads": [],
+                "domain_intel": {
+                    "domain_age_days": None,
+                    "ssl_issuer": "Let's Encrypt",
+                    "ssl_is_valid": False,
+                    "ssl_verification_error": "Hostname mismatch",
+                },
+            },
+            rules=load_rules(),
+            use_llm=False,
+        )
+        web_ids = {f["rule_id"] for f in res["website_red_flags"]}
+        self.assertIn("DOM_05", web_ids)
+        self.assertIn("DOM_06", web_ids)
+        self.assertIn("CNT_01", web_ids)
+        self.assertIn("CNT_05", web_ids)
+        self.assertNotIn("DOM_01", web_ids)
+        self.assertEqual(res["risk_level"], "High")
+        self.assertEqual(res["action_recommended"], "Notice")
+        exp = res["score_explanation"]
+        self.assertTrue(exp["escalation_applied"])
+        self.assertIn("CNT_01", exp["escalation_reason"])
+        self.assertTrue(exp["website_formula"])
+
+    def test_tls_invalid_cert_populates_metadata_instead_of_unavailable(self) -> None:
+        import importlib
+        import ssl
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        if not Path("sandbox-worker/collector.py").exists():
+            self.skipTest("sandbox-worker directory not mounted")
+        sb_dir = str(Path("sandbox-worker").resolve())
+        if sb_dir not in sys.path:
+            sys.path.insert(0, sb_dir)
+
+        stubs: dict[str, types.ModuleType] = {}
+        try:
+            import dns.resolver  # noqa: F401
+        except ImportError:
+            dns_mod = types.ModuleType("dns")
+            dns_res = types.ModuleType("dns.resolver")
+            dns_res.resolve = MagicMock(side_effect=Exception("offline"))
+            dns_mod.resolver = dns_res
+            stubs.update({"dns": dns_mod, "dns.resolver": dns_res})
+        for mod_name in ("whois", "playwright", "playwright.async_api", "pyzbar", "pyzbar.pyzbar", "bs4", "PIL", "PIL.Image"):
+            try:
+                importlib.import_module(mod_name)
+            except ImportError:
+                m = types.ModuleType(mod_name)
+                if mod_name == "whois":
+                    m.whois = MagicMock(side_effect=Exception("offline"))
+                elif mod_name == "playwright.async_api":
+                    m.async_playwright = MagicMock()
+                    m.TimeoutError = TimeoutError
+                elif mod_name == "pyzbar.pyzbar":
+                    m.decode = MagicMock(return_value=[])
+                elif mod_name == "bs4":
+                    m.BeautifulSoup = MagicMock()
+                stubs[mod_name] = m
+
+        with patch.dict(sys.modules, stubs):
+            sb_collector = importlib.import_module("collector")
+            sample_decoded = {
+                "subject": ((("commonName", "other-host.duckdns.org"),),),
+                "issuer": ((("organizationName", "Let's Encrypt"),), (("commonName", "YE2"),)),
+                "serialNumber": "05AABBCCDD",
+                "notBefore": "Dec  9 00:00:00 2026 GMT",
+                "notAfter": "Mar  9 00:00:00 2027 GMT",
+                "subjectAltName": (("DNS", "other-host.duckdns.org"),),
+            }
+
+            sock_bad = MagicMock()
+            sock_bad.connect.side_effect = ssl.SSLCertVerificationError(10, "Hostname mismatch, certificate is not valid")
+            ctx_verify = MagicMock()
+            ctx_verify.wrap_socket.return_value.__enter__.return_value = sock_bad
+
+            sock_noverify = MagicMock()
+            sock_noverify.getpeercert.return_value = b"FAKE_DER_BYTES"
+            ctx_noverify = MagicMock()
+            ctx_noverify.wrap_socket.return_value.__enter__.return_value = sock_noverify
+
+            fake_pinned = MagicMock()
+            fake_pinned.pinned_ip = "203.0.113.10"
+
+            with patch.object(sb_collector, "resolve_and_pin_url", return_value=fake_pinned), patch.object(
+                sb_collector.ssl, "create_default_context", return_value=ctx_verify
+            ), patch.object(sb_collector.ssl, "SSLContext", return_value=ctx_noverify), patch.object(
+                sb_collector.ssl, "DER_cert_to_PEM_cert", return_value="-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+            ), patch.object(
+                sb_collector.ssl._ssl, "_test_decode_cert", return_value=sample_decoded
+            ), patch.object(sb_collector.dns.resolver, "resolve", side_effect=Exception("offline")), patch.object(
+                sb_collector.whois, "whois", side_effect=Exception("offline")
+            ):
+                intel = sb_collector.collect_domain_intel("bad-tls-test.duckdns.org", {})
+
+        self.assertEqual(intel["ssl_issuer"], "Let's Encrypt")
+        self.assertEqual(intel["ssl_subject"], "other-host.duckdns.org")
+        self.assertFalse(intel["ssl_is_valid"])
+        self.assertIn("Hostname mismatch", intel["ssl_verification_error"])
+        self.assertIsNotNone(intel["ssl_sha256_fingerprint"])
+
 
 if __name__ == "__main__":
     unittest.main()

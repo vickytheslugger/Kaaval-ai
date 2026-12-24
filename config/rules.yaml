@@ -50,10 +50,12 @@ website_red_flags:
   - { id: "DOM_03", category: "Domain", label: "Look-alike or typosquatted domain", weight: 10 }
   - { id: "DOM_04", category: "Domain", label: "Hosted on known malicious IP/ASN or shared scam cluster", weight: 9 }
   - { id: "DOM_05", category: "Domain", label: "Suspicious/self-signed or very short-lived SSL cert", weight: 6 }
+  - { id: "DOM_06", category: "Domain", label: "Hosted on free dynamic DNS or free subdomain service", weight: 8 }
   - { id: "CNT_01", category: "Content", label: "Fake government/banking/institutional identity", weight: 10 }
   - { id: "CNT_02", category: "Content", label: "Unrealistic returns, offers, or urgent payment demands", weight: 7 }
   - { id: "CNT_03", category: "Content", label: "Credential harvesting / fake login form detected", weight: 10 }
   - { id: "CNT_04", category: "Content", label: "Suspicious multi-hop redirects", weight: 6 }
+  - { id: "CNT_05", category: "Content", label: "Unverified APK / executable download on impersonating site", weight: 10 }
   - { id: "COR_01", category: "Correlation", label: "Confirmed blacklist match", weight: 10 }
   - { id: "COR_02", category: "Correlation", label: "Linked to previous NCRP complaints", weight: 9 }
   - { id: "COR_03", category: "Correlation", label: "Previous blocking/takedown action on related infra", weight: 9 }
