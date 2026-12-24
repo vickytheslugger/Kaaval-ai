@@ -1,0 +1,136 @@
+name: kaaval-test
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: kaaval_test_postgres
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: kaaval_test_db
+      KAAVAL_ENV: test
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - test_pgdata:/var/lib/postgresql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d kaaval_test_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - test_zone_a_offline_net
+
+  redis:
+    image: redis:8.6-alpine
+    container_name: kaaval_test_redis
+    restart: "no"
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - test_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - test_zone_a_offline_net
+
+  zone_b_sandbox:
+    build: ./sandbox-worker
+    container_name: kaaval_test_zone_b_sandbox
+    restart: "no"
+    environment:
+      KAAVAL_ENV: test
+    ports:
+      - "127.0.0.1:18001:8001"
+    volumes:
+      - test_evidence_data:/app/evidence_store
+    networks:
+      - test_zone_b_egress_net
+      - test_zone_ab_bridge
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 256
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: kaaval_test_zone_a_backend
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      KAAVAL_ENV: test
+      KAAVAL_ALLOW_TEST_RESET: "true"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: kaaval_test_db
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      ZONE_B_URL: http://zone_b_sandbox:8001
+      OLLAMA_BASE_URL: ${OLLAMA_DOCKER_URL:-http://host.docker.internal:11434}
+      KAAVAL_CORS_ORIGINS: http://127.0.0.1:13080,http://localhost:13080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:18080:8000"
+    volumes:
+      - test_evidence_data:/app/evidence_store
+      - test_datasets_data:/app/datasets
+      - ./config:/app/config:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      zone_b_sandbox:
+        condition: service_started
+    networks:
+      - test_zone_a_offline_net
+      - test_zone_ab_bridge
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_URL: ""
+    container_name: kaaval_test_ui_frontend
+    restart: "no"
+    ports:
+      - "127.0.0.1:13080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - test_zone_a_offline_net
+
+networks:
+  test_zone_a_offline_net:
+    driver: bridge
+  test_zone_ab_bridge:
+    driver: bridge
+    internal: true
+  test_zone_b_egress_net:
+    driver: bridge
+
+volumes:
+  test_pgdata:
+  test_redisdata:
+  test_evidence_data:
+  test_datasets_data:

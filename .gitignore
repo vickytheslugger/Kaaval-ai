@@ -19,14 +19,18 @@ frontend/dist/
 frontend/.vite/
 npm-debug.log*
 
-# Forensic Evidence, Generated Legal Packs & Real Citizen Complaints (NEVER commit)
+# Forensic Evidence, Backups, Generated Legal Packs & Real Citizen Complaints (NEVER commit)
 /evidence/
 /backend/evidence/
 evidence_store/
 backend/evidence_store/
 evidence_vault/
+evidence_backup/
+/evidence_backup/
 generated_docs/
 backend/generated_docs/
+kaaval.dump
+*.dump
 *.docx
 *.pdf
 *.xlsx
