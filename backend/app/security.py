@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, List, Optional
@@ -28,7 +29,8 @@ DEFAULT_CORS_ORIGINS = "http://127.0.0.1:5173,http://localhost:5173"
 MAX_UPLOAD_BYTES = int(os.getenv("KAAVAL_MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))
 RATE_LIMIT_ENABLED = os.getenv("KAAVAL_RATE_LIMIT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 
-_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
+_UNSAFE_FILENAME_TOKENS = ("/", "\\", "..", "%2e%2e", "%2f", "%5c")
+_FORBIDDEN_FILENAME_CHARS = frozenset('<>:"|?*;`$\x7f')
 
 
 def get_allowed_cors_origins() -> List[str]:
@@ -141,12 +143,25 @@ class SlidingWindowRateLimiter:
 rate_limiter = SlidingWindowRateLimiter()
 
 
+def _resolve_rate_limit_identity(request: Request) -> str:
+    """Resolve client identity across Nginx reverse proxy headers without letting clients spoof login limits."""
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    peer_ip = request.client.host if request.client else "unknown"
+    # Honor proxy headers only when request arrived from local/private proxy subnet
+    if real_ip and (peer_ip in ("127.0.0.1", "::1") or peer_ip.startswith(("10.", "172.", "192.168."))):
+        return real_ip
+    if forwarded_for and (peer_ip in ("127.0.0.1", "::1") or peer_ip.startswith(("10.", "172.", "192.168."))):
+        return forwarded_for
+    return peer_ip
+
+
 def rate_limit(bucket: str, max_requests: int, window_seconds: int = 60):
     """FastAPI dependency enforcing per-IP sliding-window rate limits."""
     def _dep(request: Request) -> None:
         if not RATE_LIMIT_ENABLED and os.getenv("KAAVAL_RATE_LIMIT_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
             return
-        client_ip = request.client.host if request.client else "unknown"
+        client_ip = _resolve_rate_limit_identity(request)
         allowed, retry_after = rate_limiter.check(f"{bucket}:{client_ip}", max_requests, window_seconds)
         if not allowed:
             raise HTTPException(
@@ -158,12 +173,32 @@ def rate_limit(bucket: str, max_requests: int, window_seconds: int = 60):
     return _dep
 
 
+def _is_safe_filename_char(ch: str) -> bool:
+    if ord(ch) < 32 or ch in _FORBIDDEN_FILENAME_CHARS:
+        return False
+    cat = unicodedata.category(ch)
+    # Allow Unicode letters (incl. Tamil), digits, combining marks (Tamil vowel/pulli signs),
+    # spaces, commas, brackets, dots, underscores, hyphens, ampersands, plus, and apostrophe.
+    if cat.startswith(("L", "N", "M")):
+        return True
+    return ch in " .,_()-[]&+'#@"
+
+
 def sanitize_filename(filename: str) -> str:
-    """Validate and sanitize a single-segment filename against path traversal."""
-    if not filename or "\x00" in filename or "/" in filename or "\\" in filename or ".." in filename:
+    """Validate and sanitize a single-segment filename supporting spaces, commas, brackets, and Unicode/Tamil while blocking traversal."""
+    if not filename or "\x00" in filename:
         raise HTTPException(status_code=400, detail="Invalid filename.")
-    clean = os.path.basename(filename.strip())
-    if not _SAFE_FILENAME_RE.fullmatch(clean):
+    raw_low = filename.lower()
+    if any(tok in raw_low for tok in _UNSAFE_FILENAME_TOKENS):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    clean = unicodedata.normalize("NFC", filename.strip())
+    if not clean or clean != os.path.basename(clean) or len(clean) > 200:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    if clean.startswith(".") or clean.endswith("."):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    if not unicodedata.category(clean[0]).startswith(("L", "N")):
+        raise HTTPException(status_code=400, detail="Invalid filename characters.")
+    if any(not _is_safe_filename_char(ch) for ch in clean):
         raise HTTPException(status_code=400, detail="Invalid filename characters.")
     return clean
 

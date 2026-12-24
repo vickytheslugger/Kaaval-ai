@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CaseDetailPanel } from "./components/CaseDetailPanel";
 import { ComplaintsAndIndicatorsTab } from "./components/ComplaintsAndIndicatorsTab";
 import { MonitoringTab, ReportsAndExportsTab } from "./components/MonitoringAndReportsTab";
@@ -73,6 +73,8 @@ export default function App() {
   const [indicators, setIndicators] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
+  const detailReqSeqRef = useRef(0);
+  const liveSubmitLockRef = useRef(false);
 
   const [loadingCore, setLoadingCore] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -246,7 +248,7 @@ export default function App() {
     notify("Signed out of station session.", "info");
   }
 
-  async function loadCore() {
+  async function loadCore(preferredId = null) {
     if (!authToken) return;
     setLoadingCore(true);
     try {
@@ -270,12 +272,21 @@ export default function App() {
       if (mData) setMonitorStatus(mData);
       if (fData && Array.isArray(fData.feeds)) setThreatFeeds(fData.feeds);
       if (list.length === 0) {
+        detailReqSeqRef.current += 1;
         setSelectedId(null);
         setDetail(null);
-      } else if (!selectedId || !list.some((x) => x.id === selectedId)) {
-        setSelectedId(list[0].id);
       } else {
-        loadDetail(selectedId);
+        const targetId =
+          preferredId && list.some((x) => x.id === preferredId)
+            ? preferredId
+            : selectedId && list.some((x) => x.id === selectedId)
+              ? selectedId
+              : list[0].id;
+        if (targetId !== selectedId) {
+          setSelectedId(targetId);
+        } else {
+          loadDetail(targetId);
+        }
       }
     } catch {
       notify(`Cannot reach Zone A FastAPI on ${API} — verify Uvicorn is running.`, "error");
@@ -303,16 +314,20 @@ export default function App() {
 
   async function loadDetail(id) {
     if (!id || !authToken) return;
+    const reqSeq = ++detailReqSeqRef.current;
+    setDetail((prev) => (prev && prev.id === id ? prev : null));
     setLoadingDetail(true);
     setLegalDocs(null);
     try {
       const res = await fetch(`${API}/api/assessments/${id}`, { headers: authHeaders() });
+      if (reqSeq !== detailReqSeqRef.current) return;
       if (!res.ok) {
         const errText = await res.text();
         notify(`Inspector API Error (${res.status}): ${errText}`, "error");
         return;
       }
       const d = await res.json();
+      if (reqSeq !== detailReqSeqRef.current) return;
       setDetail(d);
       setFinalCat(d.officer_final_category || d.ai_fraud_type || FRAUD_CATEGORIES[0]);
       setVerifyStatus(
@@ -330,9 +345,13 @@ export default function App() {
       });
       setConfirmedFlags(initFlags);
     } catch (e) {
-      notify(`Failed to load assessment detail: ${e.message}`, "error");
+      if (reqSeq === detailReqSeqRef.current) {
+        notify(`Failed to load assessment detail: ${e.message}`, "error");
+      }
     } finally {
-      setLoadingDetail(false);
+      if (reqSeq === detailReqSeqRef.current) {
+        setLoadingDetail(false);
+      }
     }
   }
 
@@ -443,6 +462,7 @@ export default function App() {
       );
     });
     return [...filtered].sort((a, b) => {
+      if (sortBy === "cmp_risk_desc") return (b.complaint_risk_pct || 0) - (a.complaint_risk_pct || 0);
       if (sortBy === "pay_risk_desc") return (b.payment_risk_pct || 0) - (a.payment_risk_pct || 0);
       if (sortBy === "domain_asc") return String(a.domain || "").localeCompare(String(b.domain || ""));
       if (sortBy === "captured_desc") return new Date(b.captured_at || 0) - new Date(a.captured_at || 0);
@@ -760,6 +780,8 @@ export default function App() {
   }
 
   async function handleLiveInvestigate({ fileObj = null, rawText = "", complaintId = "", autoScan = true }) {
+    if (liveSubmitLockRef.current) return;
+    liveSubmitLockRef.current = true;
     setBusy(true);
     setLiveJob(null);
     try {
@@ -770,11 +792,20 @@ export default function App() {
       fd.append("use_llm", String(useLlm));
       fd.append("auto_scan", String(autoScan));
 
-      const startRes = await fetch(`${API}/api/live/investigate`, {
+      let startRes = await fetch(`${API}/api/live/investigate`, {
         method: "POST",
         headers: authHeaders(),
         body: fd,
       });
+      if (startRes.status === 429) {
+        const retrySecs = Math.min(Number(startRes.headers.get("Retry-After") || "2"), 5);
+        await new Promise((r) => setTimeout(r, retrySecs * 1000));
+        startRes = await fetch(`${API}/api/live/investigate`, {
+          method: "POST",
+          headers: authHeaders(),
+          body: fd,
+        });
+      }
       const startData = await startRes.json();
       if (!startRes.ok) {
         notify(`Intake failed (${startRes.status}): ${startData.detail || startRes.statusText}`, "error");
@@ -800,14 +831,17 @@ export default function App() {
           `Processed ${latest.result?.complaints_processed || 1} complaint(s) (${evalCount} domain(s) scanned) in ${latest.elapsed_seconds ?? 0}s.`,
           warnCount > 0 ? "warning" : "success"
         );
-        await loadCore();
-        if (latest.assessments?.length > 0) {
-          setSelectedId(latest.assessments[0].assessment_id);
+        const preferredId = latest.assessments?.[0]?.assessment_id || null;
+        await loadCore(preferredId);
+        if (preferredId) {
+          setSelectedId(preferredId);
+          setTab("review");
         }
       }
     } catch (err) {
       notify(`Live investigation error: ${err.message}`, "error");
     } finally {
+      liveSubmitLockRef.current = false;
       setBusy(false);
     }
   }
@@ -1253,6 +1287,7 @@ export default function App() {
                   </select>
                   <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
                     <option value="web_risk_desc">Sort: Website Risk ↓</option>
+                    <option value="cmp_risk_desc">Sort: Complaint Risk ↓</option>
                     <option value="pay_risk_desc">Sort: Payment Risk ↓</option>
                     <option value="captured_desc">Sort: Latest Capture ↓</option>
                     <option value="domain_asc">Sort: Domain A-Z</option>
@@ -1314,6 +1349,7 @@ export default function App() {
                         <div className="bars">
                           <RiskBar label="Website Risk" pct={a.website_risk_pct} color="#ef4444" />
                           <RiskBar label="Payment Risk" pct={a.payment_risk_pct} color="#f59e0b" />
+                          <RiskBar label="Complaint Risk" pct={a.complaint_risk_pct ?? 0} color="#38bdf8" />
                         </div>
                       </div>
                     ))}
@@ -1322,7 +1358,7 @@ export default function App() {
               </div>
 
               <CaseDetailPanel
-                detail={detail}
+                detail={detail && detail.id === selectedId ? detail : null}
                 detailLoading={loadingDetail}
                 busy={busy}
                 screenshotBlobUrl={screenshotBlobUrl}

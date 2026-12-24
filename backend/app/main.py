@@ -360,7 +360,7 @@ async def ingest_ncrp_file(
     file: UploadFile = File(...),
     use_llm: bool = Query(True, description="Enable local Ollama qwen3.5:4b contextual extraction"),
     current_user: dict = Depends(require_permissions("complaints:write")),
-    _: None = Depends(rate_limit("ingest", 20, 60)),
+    _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
     filename, raw_bytes = await read_and_validate_upload(file, {".xlsx", ".csv"})
 
@@ -408,7 +408,7 @@ class TextIngestRequest(BaseModel):
 def ingest_pasted_text(
     req: TextIngestRequest,
     current_user: dict = Depends(require_permissions("complaints:write")),
-    _: None = Depends(rate_limit("ingest", 20, 60)),
+    _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
     """Ingest pasted cyber complaint text (English, Tamil, or Tanglish) and optionally scan."""
     clean_text = (req.text or "").strip()
@@ -455,7 +455,7 @@ def ingest_pasted_text(
 async def ingest_transactions(
     file: UploadFile = File(...),
     current_user: dict = Depends(require_permissions("complaints:write")),
-    _: None = Depends(rate_limit("ingest", 20, 60)),
+    _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
     filename, raw_bytes = await read_and_validate_upload(file, {".csv"})
     try:
@@ -947,7 +947,7 @@ async def start_live_investigation(
     use_llm: bool = Form(True),
     auto_scan: bool = Form(True),
     current_user: dict = Depends(require_permissions("complaints:write")),
-    _: None = Depends(rate_limit("ingest", 20, 60)),
+    _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
     """Unified live intake + stage-progress job launcher for pasted text, PDF, DOCX, XLSX, or CSV."""
     rows: List[Dict[str, str]] = []
@@ -1053,7 +1053,7 @@ async def ingest_complaint_letter(
     auto_scan: bool = True,
     complaint_id: Optional[str] = None,
     current_user: dict = Depends(require_permissions("complaints:write")),
-    _: None = Depends(rate_limit("ingest", 20, 60)),
+    _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
     """Ingests a single real citizen complaint letter (.pdf, .docx, .doc, .txt) with zero duplicates."""
     filename, raw_bytes = await read_and_validate_upload(file, {".pdf", ".docx", ".doc", ".txt"})
@@ -1193,8 +1193,9 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT * FROM (
-                    SELECT DISTINCT ON (i.normalized_value)
-                           r.id, c.ncrp_complaint_id, i.normalized_value AS domain, i.correlation_status,
+                    SELECT DISTINCT ON (c.id, LOWER(i.normalized_value))
+                           r.id, c.ncrp_complaint_id, c.raw_narrative, c.ingested_at,
+                           i.normalized_value AS domain, i.correlation_status,
                            r.website_risk_pct, r.payment_risk_pct, r.risk_level,
                            r.ai_website_type, r.ai_fraud_type, r.ai_confidence,
                            r.officer_verification_status, r.officer_final_category,
@@ -1209,12 +1210,13 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     LEFT JOIN evidence_vault e ON e.id = r.evidence_id
                     WHERE COALESCE(c.is_archived, FALSE) = FALSE
                       AND LOWER(i.normalized_value) != ALL(%s)
-                    ORDER BY i.normalized_value, e.captured_at DESC NULLS LAST, r.id DESC
+                    ORDER BY c.id, LOWER(i.normalized_value), e.captured_at DESC NULLS LAST, r.id DESC
                 ) latest
-                ORDER BY latest.website_risk_pct DESC
+                ORDER BY latest.ingested_at DESC NULLS LAST, latest.website_risk_pct DESC
             """, (sorted(SOCIAL_PLATFORM_DOMAINS),))
             rows = [dict(r) for r in cur.fetchall()]
             op_map = get_domain_operational_statuses(conn, [r.get("domain") for r in rows if r.get("domain")])
+            from backend.app.scoring.risk_engine import score_complaint_risk
             for r in rows:
                 key = str(r.get("domain") or "").lower().removeprefix("www.")
                 op = op_map.get(key, {})
@@ -1224,6 +1226,16 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                 r["monitor_snapshot_count"] = int(op.get("monitor_snapshot_count") or 0)
                 r["latest_monitor_alert_type"] = op.get("latest_monitor_alert_type")
                 r["prior_action_count"] = int(op.get("prior_action_count") or 0)
+                tr = r.get("agent_trace") if isinstance(r.get("agent_trace"), list) else []
+                ld = (tr[-1].get("details") or {}) if tr else {}
+                if "complaint_risk_pct" in ld:
+                    r["complaint_risk_pct"] = ld.get("complaint_risk_pct", 0.0)
+                    r["complaint_risk_level"] = ld.get("complaint_risk_level", "Low")
+                else:
+                    cr = score_complaint_risk(r.get("raw_narrative") or "")
+                    r["complaint_risk_pct"] = cr["complaint_risk_pct"]
+                    r["complaint_risk_level"] = cr["complaint_risk_level"]
+                r.pop("raw_narrative", None)
             return rows
     finally:
         conn.close()
@@ -2069,6 +2081,16 @@ def get_assessment_detail(
             data["related_domain_investigations"] = last_details.get("related_domain_investigations") or []
             data["deep_payment_analysis"] = last_details.get("deep_payment_analysis") or {}
             data["score_explanation"] = last_details.get("score_explanation") or {}
+            if "complaint_risk_pct" in last_details:
+                data["complaint_risk_pct"] = last_details.get("complaint_risk_pct", 0.0)
+                data["complaint_risk_level"] = last_details.get("complaint_risk_level", "Low")
+                data["complaint_red_flags"] = last_details.get("complaint_red_flags") or []
+            else:
+                from backend.app.scoring.risk_engine import score_complaint_risk
+                cr = score_complaint_risk(data.get("raw_narrative") or "")
+                data["complaint_risk_pct"] = cr["complaint_risk_pct"]
+                data["complaint_risk_level"] = cr["complaint_risk_level"]
+                data["complaint_red_flags"] = cr["complaint_red_flags"]
             data["payment_labeled_indicators"] = (
                 last_details.get("payment_labeled_indicators")
                 or (data.get("payment_findings") or {}).get("labeled_indicators")

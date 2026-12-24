@@ -84,6 +84,7 @@ export function CaseDetailPanel({
   const qrList = payFindings.qr_classifications || elems.qr_classifications || [];
   const webFlags = Array.isArray(detail.website_red_flags) ? detail.website_red_flags : [];
   const payFlags = Array.isArray(detail.payment_red_flags) ? detail.payment_red_flags : [];
+  const cmpFlags = Array.isArray(detail.complaint_red_flags) ? detail.complaint_red_flags : [];
   const threatIntel = detail.threat_intel || { status: "Unknown", matches: [] };
   const redirectHistory = Array.isArray(detail.redirect_chain) ? detail.redirect_chain : [];
   const attachments = Array.isArray(detail.evidence_attachments) ? detail.evidence_attachments : [];
@@ -125,7 +126,10 @@ export function CaseDetailPanel({
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <span className={`badge ${detail.risk_level}`} style={{ fontSize: 12, padding: "4px 10px" }}>
-            {detail.risk_level} Risk (Web {detail.website_risk_pct}% | Pay {detail.payment_risk_pct}%)
+            {detail.risk_level} Risk (Web {detail.website_risk_pct}% | Pay {detail.payment_risk_pct}% | Complaint {detail.complaint_risk_pct ?? 0}%)
+          </span>
+          <span className={`badge ${detail.complaint_risk_level || "Low"}`}>
+            Complaint Risk: {detail.complaint_risk_level || "Low"} ({detail.complaint_risk_pct ?? 0}%)
           </span>
           <span className={`badge ${badgeClass(vStatus)}`}>Review: {vStatus}</span>
           <span className={`badge ${badgeClass(detail.nodal_approval_status || "Pending")}`}>
@@ -151,7 +155,7 @@ export function CaseDetailPanel({
           ["evidence", "Evidence & Chain"],
           ["intel", "Domain & Threat Intel"],
           ["payment", "Payment & QR"],
-          ["flags", `Red Flags (${webFlags.length + payFlags.length})`],
+          ["flags", `Red Flags (${webFlags.length + payFlags.length + cmpFlags.length})`],
           ["verify", "Verify, Approve & Notices"],
         ].map(([k, lbl]) => (
           <button
@@ -498,16 +502,28 @@ export function CaseDetailPanel({
         </>
       )}
 
-      {/* Website & Payment Risk Assessment + Individual Red Flags */}
+      {/* Website, Payment & Complaint Risk Assessment + Individual Red Flags */}
       {showSection("flags") && (
         <>
           <h3>
-            Website &amp; Payment Risk Assessment — Individual Red Flags ({webFlags.length + payFlags.length})
+            Website, Payment &amp; Complaint Risk Assessment — Individual Red Flags ({webFlags.length + payFlags.length + cmpFlags.length})
           </h3>
           <div className="intel-grid" style={{ marginBottom: 8 }}>
-            <div className="intel-cell"><div className="k">Website Risk Score</div><div className="v" style={{ color: "#f87171" }}>{detail.website_risk_pct ?? 0}%</div></div>
+            <div className="intel-cell">
+              <div className="k">Website Risk Score</div>
+              <div className="v" style={{ color: "#f87171" }}>
+                {detail.website_risk_pct ?? 0}%
+                {detail.capture_failure_reason ? " (page failed to load)" : ""}
+              </div>
+            </div>
             <div className="intel-cell"><div className="k">Payment Risk Score</div><div className="v" style={{ color: "#fbbf24" }}>{detail.payment_risk_pct ?? 0}%</div></div>
-            <div className="intel-cell"><div className="k">Applicable / Triggered</div><div className="v">{detail.applicable_criteria_count ?? 0} applicable • {webFlags.length + payFlags.length} triggered (wt {detail.weighted_risk_score ?? 0})</div></div>
+            <div className="intel-cell">
+              <div className="k">Complaint Risk Score (Report)</div>
+              <div className="v" style={{ color: "#38bdf8" }}>
+                {detail.complaint_risk_pct ?? 0}% ({detail.complaint_risk_level || "Low"})
+              </div>
+            </div>
+            <div className="intel-cell"><div className="k">Applicable / Triggered</div><div className="v">{detail.applicable_criteria_count ?? 0} applicable • {webFlags.length + payFlags.length} web/pay + {cmpFlags.length} complaint</div></div>
             <div className="intel-cell"><div className="k">AI Baseline (Advisory)</div><div className="v">{detail.ai_fraud_type || "Undetermined"} ({Math.round((detail.ai_confidence || 0) * 100)}% conf)</div></div>
           </div>
 
@@ -515,6 +531,7 @@ export function CaseDetailPanel({
             <div className="disclaimer-box" style={{ marginBottom: 8 }}>
               <div style={{ fontSize: 12 }}>
                 <strong>Score Breakdown:</strong> Website ({detail.score_explanation.website_formula}) • Payment ({detail.score_explanation.payment_formula})
+                {detail.score_explanation.complaint_formula ? ` • Complaint (${detail.score_explanation.complaint_formula})` : ""}
               </div>
               {detail.score_explanation.escalation_applied && (
                 <div style={{ color: "#fca5a5", fontSize: 12, marginTop: 4 }}>
@@ -524,13 +541,14 @@ export function CaseDetailPanel({
             </div>
           )}
 
-          {webFlags.length === 0 && payFlags.length === 0 ? (
-            <div className="empty-state">No automated website or payment red flags triggered for this record.</div>
+          {webFlags.length === 0 && payFlags.length === 0 && cmpFlags.length === 0 ? (
+            <div className="empty-state">No automated website, payment, or complaint red flags triggered for this record.</div>
           ) : (
             <div className="flag-list">
               {[
                 ...webFlags.map((f) => ({ ...f, _group: "Website" })),
                 ...payFlags.map((f) => ({ ...f, _group: "Payment" })),
+                ...cmpFlags.map((f) => ({ ...f, _group: "Complaint" })),
               ].map((f, idx) => {
                 const fid = f.rule_id || f.flag_id || f.id || `FLAG_${idx}`;
                 const statusLabel =

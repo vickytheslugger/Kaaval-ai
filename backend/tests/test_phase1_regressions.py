@@ -253,7 +253,7 @@ class TestPhase1BugRegressions(unittest.TestCase):
                                 "legal_audit_count": audit_cnt,
                             })
                     self._all = rows
-                elif "SELECT * FROM ( SELECT DISTINCT ON (i.normalized_value)" in s:
+                elif "SELECT * FROM ( SELECT DISTINCT ON (" in s:
                     self._all = [dict(r) for r in self.state["assessment_rows"]]
                 elif "WHERE r.id = %s" in s:
                     aid = str(params[0])

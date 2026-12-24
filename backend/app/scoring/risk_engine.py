@@ -1145,6 +1145,146 @@ def score_payment_risk(
     }
 
 
+def score_complaint_risk(
+    narrative: str,
+    payment_intel: Optional[Dict[str, Any]] = None,
+    rules: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Score victim-report risk independently of website capture availability using:
+    - Reported money lost / debit amounts / UTR references (CMP_01)
+    - OTP / PIN / CVV / credential or remote-access compromise (CMP_02)
+    - Suspect payment IDs / bank accounts / IFSC / crypto wallets in the report (CMP_03)
+    - Coercion / impersonation / urgency lure indicators (CMP_04)
+    """
+    cfg = rules or load_rules()
+    thresholds = cfg["thresholds"]
+    text = (narrative or "").strip()
+    low = text.lower()
+    if not text:
+        return {
+            "complaint_risk_pct": 0.0,
+            "complaint_risk_level": "Low",
+            "complaint_red_flags": [],
+            "complaint_score_breakdown": "0.0 / 100.0 = 0.0% (no complaint text)",
+        }
+
+    pay_ids = (payment_intel or {}).get("identifiers") or {}
+    vpas = list(pay_ids.get("upi_vpas") or [])
+    banks = list(pay_ids.get("bank_accounts") or [])
+    ifscs = list(pay_ids.get("ifsc_codes") or [])
+    cryptos = list(pay_ids.get("crypto_addresses") or [])
+    if not (vpas or banks or ifscs or cryptos):
+        from backend.app.scoring.payment_intel import _extract_bank_accounts, _extract_crypto_addresses, _extract_vpas_from_text
+        vpas, _ = _extract_vpas_from_text(text)
+        banks, ifscs, _ = _extract_bank_accounts(text)
+        cryptos, _ = _extract_crypto_addresses(text)
+
+    # Extract reported monetary amounts & UTR/transaction numbers
+    amount_matches = re.findall(r"(?:rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", low)
+    max_amount = 0.0
+    for amt_str in amount_matches:
+        try:
+            max_amount = max(max_amount, float(amt_str.replace(",", "")))
+        except ValueError:
+            pass
+    utr_matches = re.findall(r"\b(?:utr|rrn|txn(?:\s*id)?)\s*[:#\-]?\s*([A-Z0-9]{8,24})\b", text, re.IGNORECASE)
+    loss_verb_hit = _has_any_pattern(low, VICTIM_LOSS_PATTERNS) or bool(re.search(r"\b(?:lost|debited|transferred|unauthorized|unauthorised|cheated|paid)\b", low))
+
+    flags: List[Dict[str, Any]] = []
+    score = 0.0
+
+    # CMP_01: Financial loss / debit reported (up to 45 pts)
+    has_money_loss = bool((amount_matches and loss_verb_hit) or loss_verb_hit or (amount_matches and utr_matches))
+    if has_money_loss:
+        pts = 45.0 if (max_amount >= 10000 or len(utr_matches) >= 2) else 35.0
+        score += pts
+        ev = []
+        if max_amount > 0:
+            ev.append(f"reported_amount=Rs {max_amount:,.0f}")
+        if utr_matches:
+            ev.append(f"utr_count={len(utr_matches)}")
+        if not ev:
+            ev.append("victim_loss_statement=True")
+        flags.append({
+            "rule_id": "CMP_01",
+            "category": "Complaint",
+            "label": "Financial loss or unauthorized debit reported by victim",
+            "weight": pts,
+            "finding_status": "confirmed",
+            "reason": "Victim report documents monetary loss or unauthorized transfer.",
+            "evidence": ev,
+            "officer_confirmed": None,
+        })
+
+    # CMP_02: OTP / PIN / card / remote-access compromise (25 pts)
+    otp_hits = re.findall(r"\b(?:otp|pin|cvv|cvc|card\s+details|netbanking\s+password|anydesk|teamviewer|quicksupport)\b|ஓடிபி", low)
+    if otp_hits:
+        pts = 25.0
+        score += pts
+        flags.append({
+            "rule_id": "CMP_02",
+            "category": "Complaint",
+            "label": "OTP, credential, card, or remote-access compromise reported",
+            "weight": pts,
+            "finding_status": "confirmed",
+            "reason": "Complaint describes sensitive credential, OTP, card, or remote-access exposure.",
+            "evidence": [f"keywords={','.join(dict.fromkeys(otp_hits))}"],
+            "officer_confirmed": None,
+        })
+
+    # CMP_03: Suspect payment IDs / accounts / crypto / UTR reported in complaint (up to 25 pts)
+    distinct_pay_ids = len(set(vpas)) + len(set(banks)) + len(set(cryptos))
+    if distinct_pay_ids > 0 or ifscs or utr_matches:
+        pts = 25.0 if (distinct_pay_ids >= 2 or (distinct_pay_ids >= 1 and (ifscs or utr_matches))) else 15.0
+        score += pts
+        ev = (
+            [f"upi_vpa={v}" for v in vpas[:4]]
+            + [f"bank_account=ACC_{b}" for b in banks[:3]]
+            + [f"ifsc={c}" for c in ifscs[:3]]
+            + [f"crypto={c}" for c in cryptos[:3]]
+            + [f"utr={u}" for u in utr_matches[:3]]
+        )
+        flags.append({
+            "rule_id": "CMP_03",
+            "category": "Complaint",
+            "label": "Suspect payment identifiers or accounts documented in complaint",
+            "weight": pts,
+            "finding_status": "confirmed",
+            "reason": "Victim report provides specific beneficiary UPI, bank account, IFSC, or crypto destination details.",
+            "evidence": ev,
+            "officer_confirmed": None,
+        })
+
+    # CMP_04: Coercion / impersonation / urgency lure in report (15 pts)
+    coercion_hits = re.findall(
+        r"\b(?:digital\s+arrest|suspension|suspended|expired|blocked|disconnect(?:ed|ion)?|threaten|extort|blackmail|impersonat|customs\s+parcel|cbi|cyber\s+police|fake\s+(?:government|bank|portal)|if\s+unpaid)\b",
+        low,
+    )
+    if coercion_hits and (has_money_loss or distinct_pay_ids > 0 or otp_hits):
+        pts = 15.0
+        score += pts
+        flags.append({
+            "rule_id": "CMP_04",
+            "category": "Complaint",
+            "label": "Coercion, urgency, or institutional impersonation described in report",
+            "weight": pts,
+            "finding_status": "confirmed",
+            "reason": "Complaint narrative reflects pressure tactics, threat of penalty/suspension, or impersonation.",
+            "evidence": [f"markers={','.join(dict.fromkeys(coercion_hits[:5]))}"],
+            "officer_confirmed": None,
+        })
+
+    pct = round(min(100.0, score), 2)
+    level = _level_from_pct(pct, thresholds)
+    return {
+        "complaint_risk_pct": pct,
+        "complaint_risk_level": level,
+        "complaint_red_flags": flags,
+        "complaint_score_breakdown": f"{score:.1f} report points (capped 100.0) = {pct}% ({level})",
+    }
+
+
 def evaluate_dual_risk_in_memory(
     domain: str,
     narrative: str,
@@ -1239,6 +1379,11 @@ def evaluate_dual_risk_in_memory(
         has_suspicious_redirect=web_res["has_suspicious_redirect"],
         rules=cfg,
     )
+    complaint_res = score_complaint_risk(
+        narrative=narrative,
+        payment_intel=pay_res["payment_intel"],
+        rules=cfg,
+    )
 
     website_risk_pct = web_res["website_risk_pct"]
     payment_risk_pct = pay_res["payment_risk_pct"]
@@ -1312,6 +1457,7 @@ def evaluate_dual_risk_in_memory(
     score_explanation = {
         "website_formula": f"{web_res['confirmed_weight']:.1f} confirmed weight / {web_res['applicable_weight']:.1f} applicable weight = {website_risk_pct}%",
         "payment_formula": f"{pay_res['confirmed_weight']:.1f} confirmed weight / {pay_res['applicable_weight']:.1f} applicable weight = {payment_risk_pct}%",
+        "complaint_formula": complaint_res["complaint_score_breakdown"],
         "base_risk_level": base_risk_level,
         "final_risk_level": risk_level,
         "escalation_applied": escalation_applied,
@@ -1352,6 +1498,9 @@ def evaluate_dual_risk_in_memory(
         "ai_uncertainty_reason": cls_meta["ai_uncertainty_reason"],
         "blacklist_only_match": blacklist_only_match,
         "narrative_fraud_context": extract_narrative_fraud_context(narrative),
+        "complaint_risk_pct": complaint_res["complaint_risk_pct"],
+        "complaint_risk_level": complaint_res["complaint_risk_level"],
+        "complaint_red_flags": complaint_res["complaint_red_flags"],
         "score_explanation": score_explanation,
         "action_recommended": action_rec,
         "website_flags_count": web_res["triggered_rules_count"],
@@ -1474,6 +1623,9 @@ def evaluate_dual_risk(
         "ai_uncertainty_reason": result["ai_uncertainty_reason"],
         "blacklist_only_match": result["blacklist_only_match"],
         "narrative_fraud_context": result["narrative_fraud_context"],
+        "complaint_risk_pct": result["complaint_risk_pct"],
+        "complaint_risk_level": result["complaint_risk_level"],
+        "complaint_red_flags": result["complaint_red_flags"],
         "score_explanation": result["score_explanation"],
         "payment_intel": pay_intel,
         "agent_trace": agent_trace or [],

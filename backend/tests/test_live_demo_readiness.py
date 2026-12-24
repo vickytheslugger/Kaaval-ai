@@ -568,6 +568,132 @@ class TestLiveDemoReadiness(unittest.TestCase):
         self.assertIn("Hostname mismatch", intel["ssl_verification_error"])
         self.assertIsNotNone(intel["ssl_sha256_fingerprint"])
 
+    def test_sanitize_filename_accepts_spaces_commas_brackets_tamil_and_blocks_traversal(self) -> None:
+        from fastapi import HTTPException
+        from backend.app.security import sanitize_filename
+
+        for ok_name in (
+            "NCRP Complaint 2026.pdf",
+            "Case, 123 (Final) [signed].docx",
+            "சைபர் புகார் (1), சென்னை.pdf",
+            "Report & Summary + Draft's.xlsx",
+        ):
+            self.assertEqual(sanitize_filename(ok_name), ok_name)
+
+        for bad_name in (
+            "../.env",
+            "..\\secret.pdf",
+            "sub/file.pdf",
+            "%2e%2e/x.pdf",
+            ".hidden.pdf",
+            "bad<name>.pdf",
+            "evil;rm.pdf",
+            "a\x00b.pdf",
+            "",
+        ):
+            with self.assertRaises(HTTPException, msg=f"Should reject unsafe filename {bad_name!r}") as ctx:
+                sanitize_filename(bad_name)
+            self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_complaint_risk_scored_separately_even_when_site_fails_to_load(self) -> None:
+        from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules
+
+        rules = load_rules()
+        offline_case = evaluate_dual_risk_in_memory(
+            domain="dead-scam-portal.invalid",
+            narrative=(
+                "Lost Rs 25,000 after sharing OTP and AnyDesk PIN on fake KYC alert. "
+                "Transferred via UPI fraud1@okaxis, mule2@ybl and bank account 401900887766 IFSC ICIC0000009 (UTR 635810249118)."
+            ),
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": False,
+                "capture_failure_reason": "DNS resolution failure",
+                "original_url": "https://dead-scam-portal.invalid",
+                "final_url": None,
+                "visible_text": "",
+                "detected_elements": {},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": None},
+            },
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertEqual(offline_case["website_risk_pct"], 0.0)
+        self.assertGreaterEqual(offline_case["complaint_risk_pct"], 75.0)
+        self.assertIn(offline_case["complaint_risk_level"], ("High", "Critical"))
+        cmp_ids = {f["rule_id"] for f in offline_case["complaint_red_flags"]}
+        self.assertTrue({"CMP_01", "CMP_02", "CMP_03"}.issubset(cmp_ids))
+        self.assertIn("complaint_formula", offline_case["score_explanation"])
+
+        benign_case = evaluate_dual_risk_in_memory(
+            domain="example.com",
+            narrative="Read official cyber safety article on example.com.",
+            correlation_status="Whitelisted or Benign",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://example.com",
+                "final_url": "https://example.com",
+                "visible_text": "Cyber hygiene guide.",
+                "detected_elements": {},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": 3000},
+            },
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertEqual(benign_case["complaint_risk_pct"], 0.0)
+        self.assertEqual(benign_case["complaint_risk_level"], "Low")
+        self.assertEqual(benign_case["complaint_red_flags"], [])
+
+    def test_pdf_upload_handles_unicode_filename_and_proxy_rate_limit(self) -> None:
+        from unittest.mock import MagicMock
+        import pymupdf
+        from backend.app.auth import ROLE_PERMISSIONS, issue_access_token
+        from backend.app.security import rate_limiter
+
+        rate_limiter.reset()
+        token = issue_access_token({
+            "username": "analyst",
+            "role": "analyst",
+            "officer_id": "TNCCW-TEST",
+            "display_name": "Test Analyst",
+            "permissions": ROLE_PERMISSIONS["analyst"],
+        })
+        headers = {"Authorization": f"Bearer {token}"}
+        client = TestClient(app)
+
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((50, 72), "Complaint Ref TN-PDF-901: Paid Rs 5000 via scam@okaxis after OTP on https://offline-lure.invalid")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        # Verify 25 sequential PDF uploads with spaces, commas, brackets, and Tamil filename succeed without hitting old 20/min 429
+        with patch("backend.app.security.get_redis_client", return_value=None), patch(
+            "backend.app.main.get_db_conn"
+        ), patch("backend.app.main._ingest_complaint_rows") as mock_ingest, patch(
+            "backend.app.main.record_audit_event_standalone"
+        ):
+            mock_ingest.return_value = {
+                "complaints_processed": 1,
+                "new_indicators_inserted": 2,
+                "warnings": [],
+                "results": [{"ncrp_complaint_id": "TN-PDF-901", "language": "English", "warnings": [], "indicators_found": 2, "indicators": []}],
+            }
+            for idx in range(25):
+                r = client.post(
+                    "/api/live/investigate",
+                    files={"file": (f"புகார் (Case, #{idx}) [Copy].pdf", pdf_bytes, "application/pdf")},
+                    data={"use_llm": "false", "auto_scan": "false"},
+                    headers={**headers, "X-Real-IP": "198.51.100.42"},
+                )
+                self.assertEqual(r.status_code, 200, msg=f"Upload #{idx} failed with {r.status_code}: {r.text}")
+
 
 if __name__ == "__main__":
     unittest.main()
