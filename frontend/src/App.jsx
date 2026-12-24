@@ -1,8 +1,65 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Component, useEffect, useMemo, useRef, useState } from "react";
 import { CaseDetailPanel } from "./components/CaseDetailPanel";
 import { ComplaintsAndIndicatorsTab } from "./components/ComplaintsAndIndicatorsTab";
 import { MonitoringTab, ReportsAndExportsTab } from "./components/MonitoringAndReportsTab";
 import { KpiDashboard, WorkflowStepper } from "./components/WorkflowOverview";
+
+class TabErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error, info) {
+    console.error(`[TabErrorBoundary:${this.props.tabName || "tab"}]`, error, info);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            border: "1px solid rgba(239,68,68,0.5)",
+            background: "rgba(127,29,29,0.22)",
+          }}
+        >
+          <h2 style={{ color: "#fca5a5", marginTop: 0 }}>
+            Tab Render Error ({this.props.tabName || "Active Tab"})
+          </h2>
+          <p style={{ fontSize: 13, color: "#fecaca" }}>
+            This section encountered a runtime UI error and was isolated so the rest of the workspace remains usable:{" "}
+            <code>{this.state.error?.message || String(this.state.error)}</code>
+          </p>
+          <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => this.setState({ error: null })}
+            >
+              Retry Tab
+            </button>
+            {this.props.tabName !== "review" && typeof this.props.onReturnReview === "function" && (
+              <button
+                type="button"
+                className="btn secondary sm"
+                onClick={this.props.onReturnReview}
+              >
+                Return to Case Review
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const API = import.meta.env?.VITE_API_URL ?? "http://127.0.0.1:8000";
 
@@ -149,6 +206,7 @@ export default function App() {
 
   const userRole = authUser?.role || null;
   const userPerms = authUser?.permissions || [];
+  const hasPerm = (perm) => userPerms.includes(perm);
   const canIngestScan = userPerms.includes("complaints:write") || ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
   const canVerifyDrafts = userPerms.includes("assessments:modify") || ["analyst", "investigating_officer", "nodal_officer"].includes(userRole);
   const canAttachEvidence = userPerms.includes("evidence:attach") || canVerifyDrafts;
@@ -1291,6 +1349,7 @@ export default function App() {
             </button>
           </nav>
 
+          <TabErrorBoundary key={tab} tabName={tab} onReturnReview={() => setTab("review")}>
           {tab === "review" && (
             <div className="split">
               <div className="card">
@@ -1906,6 +1965,7 @@ export default function App() {
               </div>
             </div>
           )}
+          </TabErrorBoundary>
         </>
       )}
     </div>
