@@ -78,7 +78,7 @@ services:
       REDIS_PORT: 6379
       ZONE_B_URL: http://zone_b_sandbox:8001
       OLLAMA_BASE_URL: ${OLLAMA_DOCKER_URL:-http://host.docker.internal:11434}
-      KAAVAL_CORS_ORIGINS: http://127.0.0.1:13080,http://localhost:13080
+      KAAVAL_CORS_ORIGINS: http://127.0.0.1:13080,http://localhost:13080,http://frontend,http://frontend:80
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

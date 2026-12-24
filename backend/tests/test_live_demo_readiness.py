@@ -1031,6 +1031,20 @@ class TestLiveDemoReadiness(unittest.TestCase):
         self.assertIn("Re-scan", app_jsx)
         self.assertNotIn("if (!pollRes.ok) break;", app_jsx)
 
+    def test_frontend_toast_notifications_contract(self) -> None:
+        app_jsx = Path("frontend/src/App.jsx").read_text(encoding="utf-8")
+        index_css = Path("frontend/src/index.css").read_text(encoding="utf-8")
+        self.assertIn("toast-viewport", app_jsx)
+        self.assertIn('aria-live="polite"', app_jsx)
+        self.assertIn('setTimeout(() => dismissToast(id), 4000)', app_jsx)
+        self.assertIn('toastType === "success" || toastType === "info"', app_jsx)
+        self.assertIn("detail.ncrp_complaint_id || detail.domain || detail.id", app_jsx)
+        self.assertIn("verification saved:", app_jsx)
+        self.assertNotIn("setBanner(", app_jsx)
+        self.assertIn("z-index: 1200;", index_css)
+        self.assertIn("right: 18px;", index_css)
+        self.assertIn("bottom: 18px;", index_css)
+
     def test_dashboard_stats_separates_threat_feed_loaded_from_feed_matched_indicators(self) -> None:
         from unittest.mock import MagicMock
         from backend.app.auth import ROLE_PERMISSIONS, issue_access_token

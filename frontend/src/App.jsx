@@ -163,11 +163,13 @@ export default function App() {
   const [vaultReport, setVaultReport] = useState(null);
   const [consolidatedPreview, setConsolidatedPreview] = useState(null);
 
-  // Policy, Threat Feeds & Status banner
+  // Policy, Threat Feeds & Toast Notifications
   const [rulesYaml, setRulesYaml] = useState("");
   const [threatFeeds, setThreatFeeds] = useState([]);
   const [liveJob, setLiveJob] = useState(null);
-  const [banner, setBanner] = useState(null); // { type: "info"|"success"|"error"|"warning", text: string }
+  const [toasts, setToasts] = useState([]); // [{ id, type: "info"|"success"|"warning"|"error", text }]
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef(new Map());
   const [busy, setBusy] = useState(false);
 
   // Auth / RBAC session state
@@ -217,8 +219,32 @@ export default function App() {
   const canDeleteComplaint = userPerms.includes("complaints:delete") || ["admin", "nodal_officer"].includes(userRole);
   const canVerifyVault = userPerms.includes("evidence:verify") || Boolean(userRole);
 
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  function dismissToast(id) {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }
+
   function notify(text, type = "info") {
-    setBanner(text ? { type, text } : null);
+    if (!text) return;
+    const toastType = ["info", "success", "warning", "error"].includes(type) ? type : "info";
+    const id = ++toastSeqRef.current;
+    setToasts((prev) => [...prev.slice(-4), { id, type: toastType, text: String(text) }]);
+    if (toastType === "success" || toastType === "info") {
+      const timer = setTimeout(() => dismissToast(id), 4000);
+      toastTimersRef.current.set(id, timer);
+    }
   }
 
   function authHeaders(extra = {}) {
@@ -640,12 +666,17 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
-        notify(`Verification blocked (${res.status}): ${data.detail}`, "error");
+        notify(`Verification blocked (${res.status}): ${data.detail || res.statusText}`, "error");
         return;
       }
-      notify(`Verification recorded (${data.verification_status}) -> ${data.final_category}`, "success");
+      const caseRef = detail.ncrp_complaint_id || detail.domain || detail.id;
+      const savedDecision = data.verification_status || verifyStatus;
+      const savedCategory = data.final_category ? ` -> ${data.final_category}` : "";
+      notify(`Case ${caseRef} verification saved: ${savedDecision}${savedCategory}`, "success");
       await loadCore();
       await loadDetail(detail.id);
+    } catch (err) {
+      notify(`Verification save failed: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -756,9 +787,12 @@ export default function App() {
           section_79_3b_notice_pdf: data.section_79_3b_notice_pdf,
         }));
       }
-      notify(`Nodal Officer (${data.nodal_approved_by}) marked takedown as ${data.status} for ${detail.domain}.`, "success");
+      const caseRef = detail.ncrp_complaint_id || detail.domain || detail.id;
+      notify(`Case ${caseRef} nodal decision saved: ${data.status} (by ${data.nodal_approved_by}).`, "success");
       await loadCore();
       await loadDetail(detail.id);
+    } catch (err) {
+      notify(`Nodal decision error: ${err.message}`, "error");
     } finally {
       setBusy(false);
     }
@@ -1293,19 +1327,29 @@ export default function App() {
         )}
       </section>
 
-      {banner && (
-        <div className={`alert-msg ${banner.type || "info"}`} role="status">
-          <span>{banner.text}</span>
-          <button
-            type="button"
-            className="btn secondary sm"
-            onClick={() => setBanner(null)}
-            aria-label="Dismiss notification"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+      <div className="toast-viewport" aria-live="polite" aria-atomic="false" aria-label="Notifications">
+        {toasts.map((t) => {
+          const isUrgent = t.type === "error" || t.type === "warning";
+          return (
+            <div
+              key={t.id}
+              className={`toast-item ${t.type}`}
+              role={isUrgent ? "alert" : "status"}
+              aria-live={isUrgent ? "assertive" : "polite"}
+            >
+              <span className="toast-text">{t.text}</span>
+              <button
+                type="button"
+                className="btn secondary sm toast-dismiss"
+                onClick={() => dismissToast(t.id)}
+                aria-label="Dismiss notification"
+              >
+                Dismiss
+              </button>
+            </div>
+          );
+        })}
+      </div>
 
       {!authToken ? (
         <div className="card">
