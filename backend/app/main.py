@@ -233,18 +233,37 @@ def _ingest_complaint_rows(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO complaints (ncrp_complaint_id, raw_narrative, suspect_details, source_file)
-                VALUES (%s, %s, %s, %s)
+                DELETE FROM risk_assessments
+                WHERE indicator_id IN (
+                    SELECT i.id
+                    FROM indicators i
+                    JOIN complaints c ON c.id = i.complaint_id
+                    WHERE c.ncrp_complaint_id = %s
+                      AND (COALESCE(c.is_archived, FALSE) = TRUE OR i.correlation_status = 'Archived')
+                )
+                """,
+                (ncrp_id,),
+            )
+            cur.execute(
+                """
+                INSERT INTO complaints (ncrp_complaint_id, raw_narrative, suspect_details, source_file, is_archived, archived_at)
+                VALUES (%s, %s, %s, %s, FALSE, NULL)
                 ON CONFLICT (ncrp_complaint_id)
                 DO UPDATE SET
                     raw_narrative = EXCLUDED.raw_narrative,
                     suspect_details = EXCLUDED.suspect_details,
-                    source_file = EXCLUDED.source_file
+                    source_file = EXCLUDED.source_file,
+                    is_archived = FALSE,
+                    archived_at = NULL
                 RETURNING id
                 """,
                 (ncrp_id, narrative, suspect, source_file),
             )
             complaint_uuid = cur.fetchone()["id"]
+            cur.execute(
+                "UPDATE indicators SET correlation_status = 'Extracted' WHERE complaint_id = %s AND correlation_status = 'Archived'",
+                (complaint_uuid,),
+            )
         ingested_complaints += 1
 
         items, ex_meta = extract_indicators_with_metadata(narrative, suspect, use_llm=use_llm)
@@ -720,6 +739,32 @@ def _execute_agentic_pipeline(
             cur.execute(query, tuple(params))
             domains = [d for d in cur.fetchall() if not is_social_platform_domain(d["domain"])]
 
+            existing_assessments: List[Dict[str, Any]] = []
+            if not force_rescan and not domains and (complaint_id or complaint_ids):
+                c_filter = "c.ncrp_complaint_id = %s" if complaint_id else "c.ncrp_complaint_id = ANY(%s)"
+                c_param: Any = complaint_id if complaint_id else list(complaint_ids or [])
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT ON (r.id)
+                        r.id::text AS assessment_id,
+                        c.ncrp_complaint_id,
+                        i.normalized_value AS domain,
+                        COALESCE(r.website_risk_pct, 0.0) AS website_risk_pct,
+                        COALESCE(r.payment_risk_pct, 0.0) AS payment_risk_pct,
+                        r.risk_level,
+                        r.ai_fraud_type,
+                        r.officer_verification_status
+                    FROM risk_assessments r
+                    JOIN indicators i ON i.id = r.indicator_id
+                    JOIN complaints c ON c.id = i.complaint_id
+                    WHERE {c_filter}
+                      AND COALESCE(c.is_archived, FALSE) = FALSE
+                    ORDER BY r.id, r.website_risk_pct DESC
+                    """,
+                    (c_param,),
+                )
+                existing_assessments = [dict(r) for r in (cur.fetchall() or [])]
+
         for row in domains:
             dom = row["domain"]
             url = _resolve_target_url_for_complaint(conn, row, dom)
@@ -753,6 +798,8 @@ def _execute_agentic_pipeline(
         "force_rescan": force_rescan,
         "cache_hits": cache_hits,
         "cache_misses": len(results) - cache_hits,
+        "skipped_already_assessed": bool(existing_assessments and not results),
+        "existing_assessments": existing_assessments,
         "orchestrator": "LangGraph (TriageAgent -> SandboxInvestigatorAgent -> CorrelationAgent -> LegalDraftingAgent)",
         "assessments": results,
     }
@@ -823,6 +870,7 @@ def _run_live_investigation_worker(
     actor_role: str,
     use_llm: bool,
     auto_scan: bool,
+    force_rescan: bool = False,
 ) -> None:
     all_warnings: List[str] = []
     try:
@@ -873,7 +921,12 @@ def _run_live_investigation_worker(
             f"Correlated {all_ind_count} indicator(s) against stored cases and official URL feeds.",
         )
 
-        scan_res: Dict[str, Any] = {"domains_evaluated": 0, "assessments": []}
+        scan_res: Dict[str, Any] = {
+            "domains_evaluated": 0,
+            "assessments": [],
+            "existing_assessments": [],
+            "skipped_already_assessed": False,
+        }
         if auto_scan and domains and cids:
             def _on_progress(stage: str, status: str, message: str, details: Dict[str, Any]) -> None:
                 _update_live_stage(job_id, stage, status, message, details)
@@ -883,7 +936,7 @@ def _run_live_investigation_worker(
                             all_warnings.append(w)
 
             scan_res = _execute_agentic_pipeline(
-                force_rescan=False,
+                force_rescan=force_rescan,
                 use_llm=use_llm,
                 progress_callback=_on_progress,
                 complaint_ids=cids,
@@ -892,6 +945,26 @@ def _run_live_investigation_worker(
                 for w in a.get("warnings") or []:
                     if w not in all_warnings:
                         all_warnings.append(w)
+
+            if scan_res.get("domains_evaluated", 0) == 0:
+                existing_assessments = scan_res.get("existing_assessments") or []
+                if scan_res.get("skipped_already_assessed") or existing_assessments:
+                    for st_id in ("sandbox_capture", "conditional_checks", "risk_and_evidence"):
+                        _update_live_stage(
+                            job_id,
+                            st_id,
+                            "skipped",
+                            "skipped - already assessed",
+                            {"already_assessed": True, "existing_count": len(existing_assessments)},
+                        )
+                else:
+                    for st_id in ("sandbox_capture", "conditional_checks", "risk_and_evidence"):
+                        _update_live_stage(
+                            job_id,
+                            st_id,
+                            "skipped",
+                            "No scannable website/domain required Zone B execution.",
+                        )
         else:
             skip_msg = (
                 "Auto-scan disabled — intake and indicator extraction completed."
@@ -902,26 +975,45 @@ def _run_live_investigation_worker(
             _update_live_stage(job_id, "conditional_checks", "skipped", "No web domain investigation required.")
             _update_live_stage(job_id, "risk_and_evidence", "completed", skip_msg)
 
-        # Mark conditional_checks explicitly once workflow reaches completion
+        # Ensure every stage is finalized — no live job may ever finish with a pending or running stage.
+        already_assessed_flag = bool(
+            scan_res.get("domains_evaluated", 0) == 0
+            and (scan_res.get("skipped_already_assessed") or scan_res.get("existing_assessments"))
+        )
+        linked_assessments = scan_res.get("assessments") or scan_res.get("existing_assessments") or []
         with _LIVE_JOBS_LOCK:
             job = _LIVE_JOBS.get(job_id)
             if job:
                 for st in job["stages"]:
-                    if st["id"] == "conditional_checks":
-                        if st["status"] == "running":
-                            st["status"] = "completed"
+                    if st["status"] == "running":
+                        st["status"] = "completed"
+                        if st["id"] == "conditional_checks":
                             st["message"] = "Conditional deep analysis checks completed."
-                        elif st["status"] == "pending":
-                            st["status"] = "skipped"
+                        elif not st.get("message"):
+                            st["message"] = "Stage completed."
+                    elif st["status"] == "pending":
+                        st["status"] = "skipped"
+                        if already_assessed_flag and st["id"] in (
+                            "sandbox_capture",
+                            "conditional_checks",
+                            "risk_and_evidence",
+                        ):
+                            st["message"] = "skipped - already assessed"
+                        elif st["id"] == "conditional_checks":
                             st["message"] = "No conditional deep branches triggered."
+                        elif not st.get("message") or st["message"] == "Waiting...":
+                            st["message"] = "Skipped (no execution needed)."
                 job["status"] = "completed"
                 job["warnings"] = list(dict.fromkeys(all_warnings))
-                job["assessments"] = scan_res.get("assessments") or []
+                job["assessments"] = linked_assessments
+                job["already_assessed"] = already_assessed_flag
+                job["force_rescan"] = force_rescan
                 job["elapsed_seconds"] = round(time.monotonic() - job["started_at"], 2)
                 job["result"] = {
                     "complaints_processed": ingested["complaints_processed"],
                     "new_indicators_inserted": ingested["new_indicators_inserted"],
                     "domains_evaluated": scan_res.get("domains_evaluated", 0),
+                    "already_assessed": already_assessed_flag,
                     "ncrp_complaint_ids": cids,
                     "results": ingested["results"],
                 }
@@ -946,6 +1038,7 @@ async def start_live_investigation(
     complaint_id: Optional[str] = Form(None),
     use_llm: bool = Form(True),
     auto_scan: bool = Form(True),
+    force_rescan: bool = Form(False),
     current_user: dict = Depends(require_permissions("complaints:write")),
     _: None = Depends(rate_limit("ingest", 60, 60)),
 ):
@@ -1000,6 +1093,7 @@ async def start_live_investigation(
             "actor_role": current_user["role"],
             "use_llm": use_llm,
             "auto_scan": auto_scan,
+            "force_rescan": force_rescan,
         },
         daemon=True,
     )

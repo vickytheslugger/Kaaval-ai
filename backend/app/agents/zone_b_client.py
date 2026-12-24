@@ -158,7 +158,8 @@ def save_zone_b_evidence(
         redirect_chain=dedup_chain,
     )
     elems["qr_classifications"] = pay_signals.get("qr_classifications", [])
-    captured_at_raw = zb.get("captured_at") or now
+    # Never reuse a stale Redis-cached capture timestamp when appending to the monotonic evidence_vault chain
+    captured_at_raw = now if zb.get("cache_hit") else (zb.get("captured_at") or now)
     captured_at_dt = datetime.fromisoformat(_normalize_utc_iso(captured_at_raw))
     domain_intel = dict(zb.get("domain_intel") or {})
     visible_text = zb.get("visible_text") or ""

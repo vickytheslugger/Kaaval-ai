@@ -75,6 +75,7 @@ export default function App() {
   const [detail, setDetail] = useState(null);
   const detailReqSeqRef = useRef(0);
   const liveSubmitLockRef = useRef(false);
+  const lastLiveInputRef = useRef(null);
 
   const [loadingCore, setLoadingCore] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -779,11 +780,39 @@ export default function App() {
     }
   }
 
-  async function handleLiveInvestigate({ fileObj = null, rawText = "", complaintId = "", autoScan = true }) {
+  async function handleLiveInvestigate({ fileObj = null, rawText = "", complaintId = "", autoScan = true, forceRescan = false }) {
     if (liveSubmitLockRef.current) return;
     liveSubmitLockRef.current = true;
+    lastLiveInputRef.current = { fileObj, rawText, complaintId, autoScan };
     setBusy(true);
     setLiveJob(null);
+    const failLiveJob = (errMsg) => {
+      setLiveJob((prev) => {
+        if (!prev) {
+          return {
+            job_id: "error",
+            status: "failed",
+            input_label: fileObj ? fileObj.name : complaintId || "Submitted Input",
+            error: errMsg,
+            elapsed_seconds: 0,
+            stages: [],
+            assessments: [],
+            warnings: [errMsg],
+          };
+        }
+        return {
+          ...prev,
+          status: "failed",
+          error: errMsg,
+          stages: (prev.stages || []).map((st) =>
+            st.status === "pending" || st.status === "running"
+              ? { ...st, status: "failed", message: errMsg }
+              : st
+          ),
+        };
+      });
+      notify(errMsg, "error");
+    };
     try {
       const fd = new FormData();
       if (fileObj) fd.append("file", fileObj);
@@ -791,6 +820,7 @@ export default function App() {
       if (complaintId) fd.append("complaint_id", complaintId);
       fd.append("use_llm", String(useLlm));
       fd.append("auto_scan", String(autoScan));
+      fd.append("force_rescan", String(forceRescan));
 
       let startRes = await fetch(`${API}/api/live/investigate`, {
         method: "POST",
@@ -808,22 +838,54 @@ export default function App() {
       }
       const startData = await startRes.json();
       if (!startRes.ok) {
-        notify(`Intake failed (${startRes.status}): ${startData.detail || startRes.statusText}`, "error");
+        failLiveJob(`Intake failed (${startRes.status}): ${startData.detail || startRes.statusText}`);
         return;
       }
       setLiveJob(startData);
 
       let latest = startData;
+      let pollCount = 0;
       while (latest.status === "running") {
+        if (pollCount >= 600) {
+          failLiveJob("Polling failed: investigation status check timed out.");
+          return;
+        }
+        pollCount += 1;
         await new Promise((r) => setTimeout(r, 350));
-        const pollRes = await fetch(`${API}/api/live/jobs/${latest.job_id}`, { headers: authHeaders() });
-        if (!pollRes.ok) break;
-        latest = await pollRes.json();
+        let pollRes;
+        let pollBody = null;
+        try {
+          pollRes = await fetch(`${API}/api/live/jobs/${latest.job_id}`, { headers: authHeaders() });
+          const rawBody = await pollRes.text();
+          try {
+            pollBody = rawBody ? JSON.parse(rawBody) : null;
+          } catch {
+            pollBody = null;
+          }
+        } catch (pollErr) {
+          failLiveJob(`Polling failed: ${pollErr.message || "Network error while checking job status."}`);
+          return;
+        }
+        if (!pollRes.ok || !pollBody) {
+          const detail = pollBody?.detail || pollRes.statusText || "Unable to fetch live job status";
+          failLiveJob(`Polling failed (${pollRes.status}): ${detail}`);
+          return;
+        }
+        latest = pollBody;
         setLiveJob(latest);
       }
 
       if (latest.status === "failed") {
         notify(`Investigation failed: ${latest.error || "Unknown error"}`, "error");
+      } else if (latest.already_assessed) {
+        const linkedCount = latest.assessments?.length || 0;
+        notify(
+          `Already assessed (${linkedCount} existing result(s) linked). Open Case Review or click Re-scan.`,
+          "info"
+        );
+        const preferredId = latest.assessments?.[0]?.assessment_id || null;
+        await loadCore(preferredId);
+        if (preferredId) setSelectedId(preferredId);
       } else {
         const evalCount = latest.result?.domains_evaluated || 0;
         const warnCount = (latest.warnings || []).length;
@@ -839,7 +901,7 @@ export default function App() {
         }
       }
     } catch (err) {
-      notify(`Live investigation error: ${err.message}`, "error");
+      failLiveJob(`Live investigation error: ${err.message}`);
     } finally {
       liveSubmitLockRef.current = false;
       setBusy(false);
@@ -1672,18 +1734,53 @@ export default function App() {
                       </h2>
                       <span style={{ fontSize: 12, color: "#94a3b8" }}>
                         Status: <strong>{(liveJob.status || "running").toUpperCase()}</strong>
+                        {liveJob.already_assessed ? " — Existing assessment linked (already assessed)" : ""}
                       </span>
                     </div>
-                    {liveJob.assessments?.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => handleInspectAssessment(liveJob.assessments[0].assessment_id)}
-                      >
-                        Open Case Review ({liveJob.assessments.length})
-                      </button>
-                    )}
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {liveJob.assessments?.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => handleInspectAssessment(liveJob.assessments[0].assessment_id)}
+                        >
+                          {liveJob.already_assessed
+                            ? `Open Existing Result (${liveJob.assessments.length})`
+                            : `Open Case Review (${liveJob.assessments.length})`}
+                        </button>
+                      )}
+                      {liveJob.already_assessed && lastLiveInputRef.current && (
+                        <button
+                          type="button"
+                          className="btn primary sm"
+                          disabled={busy || !canIngestScan}
+                          onClick={() =>
+                            handleLiveInvestigate({
+                              ...lastLiveInputRef.current,
+                              forceRescan: true,
+                            })
+                          }
+                        >
+                          Re-scan
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {liveJob.error && (
+                    <div
+                      className="disclaimer-box"
+                      role="alert"
+                      style={{
+                        marginBottom: 10,
+                        borderColor: "rgba(239,68,68,0.55)",
+                        color: "#fca5a5",
+                        background: "rgba(127,29,29,0.22)",
+                      }}
+                    >
+                      <strong>Polling / Pipeline Error:</strong> {liveJob.error}
+                    </div>
+                  )}
 
                   {liveJob.warnings?.length > 0 && (
                     <div className="disclaimer-box" style={{ marginBottom: 10, borderColor: "rgba(234,179,8,0.45)", color: "#fde047" }}>
@@ -1707,6 +1804,8 @@ export default function App() {
                           ? "FAILED_ACCESS"
                           : st.status === "running"
                           ? "Modified"
+                          : st.status === "skipped"
+                          ? "skipped"
                           : "pending";
                       return (
                         <div key={st.id} className={`decision-item ${st.status === "running" ? "triggered" : st.status === "degraded" ? "capped" : ""}`}>

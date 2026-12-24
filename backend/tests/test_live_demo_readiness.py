@@ -694,6 +694,343 @@ class TestLiveDemoReadiness(unittest.TestCase):
                 )
                 self.assertEqual(r.status_code, 200, msg=f"Upload #{idx} failed with {r.status_code}: {r.text}")
 
+    def test_already_assessed_resubmit_skips_with_link_and_supports_force_rescan(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app import main as main_mod
+        from backend.app.auth import ROLE_PERMISSIONS, issue_access_token
+        from backend.app.security import rate_limiter
+
+        rate_limiter.reset()
+        existing_row = {
+            "assessment_id": "11111111-1111-1111-1111-111111111111",
+            "ncrp_complaint_id": "TN-EXISTING-01",
+            "domain": "repeat-scam.example",
+            "website_risk_pct": 85.0,
+            "payment_risk_pct": 40.0,
+            "risk_level": "Critical",
+            "ai_fraud_type": "Fake Loan",
+            "officer_verification_status": "Confirmed Fraud",
+        }
+
+        cur_mock = MagicMock()
+        cur_mock.fetchall.side_effect = [
+            [],            # domains query (skipped because NOT EXISTS fails on existing risk_assessment)
+            [existing_row], # existing_assessments query
+        ]
+        conn_mock = MagicMock()
+        conn_mock.cursor.return_value.__enter__.return_value = cur_mock
+
+        with patch("backend.app.main.get_db_conn", return_value=conn_mock):
+            pipe_res = main_mod._execute_agentic_pipeline(
+                force_rescan=False,
+                complaint_ids=["TN-EXISTING-01"],
+                use_llm=False,
+            )
+
+        self.assertEqual(pipe_res["domains_evaluated"], 0)
+        self.assertTrue(pipe_res["skipped_already_assessed"])
+        self.assertEqual(len(pipe_res["existing_assessments"]), 1)
+        self.assertEqual(pipe_res["existing_assessments"][0]["assessment_id"], existing_row["assessment_id"])
+
+        job_id = "test-already-assessed-job"
+        with main_mod._LIVE_JOBS_LOCK:
+            main_mod._LIVE_JOBS[job_id] = main_mod._new_live_job(job_id, "pasted_text")
+
+        with patch("backend.app.main.get_db_conn", return_value=conn_mock), patch(
+            "backend.app.main._ingest_complaint_rows",
+            return_value={
+                "complaints_processed": 1,
+                "new_indicators_inserted": 0,
+                "warnings": [],
+                "results": [{
+                    "ncrp_complaint_id": "TN-EXISTING-01",
+                    "language": "English",
+                    "warnings": [],
+                    "indicators_found": 1,
+                    "indicators": [{"type": "domain", "value": "repeat-scam.example"}],
+                }],
+            },
+        ), patch("backend.app.main._execute_agentic_pipeline", return_value=pipe_res):
+            main_mod._run_live_investigation_worker(
+                job_id,
+                [{"ncrp_complaint_id": "TN-EXISTING-01", "raw_narrative": "Visit https://repeat-scam.example", "suspect_details": ""}],
+                source_file="pasted_text",
+                input_meta={"format": "text"},
+                actor_id="TNCCW-TEST",
+                actor_role="analyst",
+                use_llm=False,
+                auto_scan=True,
+                force_rescan=False,
+            )
+
+        with main_mod._LIVE_JOBS_LOCK:
+            finished_job = main_mod._LIVE_JOBS.pop(job_id)
+
+        self.assertEqual(finished_job["status"], "completed")
+        self.assertTrue(finished_job["already_assessed"])
+        self.assertEqual(finished_job["assessments"][0]["assessment_id"], existing_row["assessment_id"])
+        stages = {s["id"]: s for s in finished_job["stages"]}
+        for sid in ("sandbox_capture", "conditional_checks", "risk_and_evidence"):
+            self.assertEqual(stages[sid]["status"], "skipped")
+            self.assertEqual(stages[sid]["message"], "skipped - already assessed")
+        for s in finished_job["stages"]:
+            self.assertNotIn(s["status"], ("pending", "running"))
+
+        # Verify force_rescan=True forwards to worker & _execute_agentic_pipeline
+        token = issue_access_token({
+            "username": "analyst",
+            "role": "analyst",
+            "officer_id": "TNCCW-TEST",
+            "display_name": "Test Analyst",
+            "permissions": ROLE_PERMISSIONS["analyst"],
+        })
+        client = TestClient(app)
+        with patch("backend.app.security.get_redis_client", return_value=None), patch(
+            "backend.app.main.get_db_conn", return_value=conn_mock
+        ), patch(
+            "backend.app.main._ingest_complaint_rows",
+            return_value={
+                "complaints_processed": 1,
+                "new_indicators_inserted": 0,
+                "warnings": [],
+                "results": [{
+                    "ncrp_complaint_id": "TN-EXISTING-01",
+                    "language": "English",
+                    "warnings": [],
+                    "indicators_found": 1,
+                    "indicators": [{"type": "domain", "value": "repeat-scam.example"}],
+                }],
+            },
+        ), patch("backend.app.main._execute_agentic_pipeline") as mock_pipe:
+            def _fake_pipe(**kwargs):
+                cb = kwargs.get("progress_callback")
+                if cb:
+                    cb("sandbox_capture", "completed", "Captured", {})
+                    cb("risk_and_evidence", "completed", "Scored", {})
+                return {
+                    "domains_evaluated": 1,
+                    "skipped_already_assessed": False,
+                    "existing_assessments": [],
+                    "assessments": [{**existing_row, "assessment_id": "22222222-2222-2222-2222-222222222222"}],
+                }
+
+            mock_pipe.side_effect = _fake_pipe
+            r = client.post(
+                "/api/live/investigate",
+                data={"text": "Visit https://repeat-scam.example", "complaint_id": "TN-EXISTING-01", "use_llm": "false", "auto_scan": "true", "force_rescan": "true"},
+                headers={"Authorization": f"Bearer {token}", "X-Real-IP": "198.51.100.77"},
+            )
+            self.assertEqual(r.status_code, 200)
+            jid = r.json()["job_id"]
+            import time
+            for _ in range(30):
+                jr = client.get(f"/api/live/jobs/{jid}", headers={"Authorization": f"Bearer {token}"})
+                if jr.json()["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertTrue(mock_pipe.called)
+            self.assertTrue(mock_pipe.call_args.kwargs.get("force_rescan"))
+            data = jr.json()
+            self.assertEqual(data["status"], "completed")
+            self.assertFalse(data["already_assessed"])
+            for s in data["stages"]:
+                self.assertNotIn(s["status"], ("pending", "running"))
+
+    def test_resubmit_deleted_complaint_unarchives_and_reruns(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app import main as main_mod
+
+        cur_mock = MagicMock()
+        def _fake_fetchone():
+            last_sql = str(cur_mock.execute.call_args.args[0]) if cur_mock.execute.call_args else ""
+            if "INSERT INTO complaints" in last_sql:
+                return {"id": "comp-uuid-del-1"}
+            return {"id": "ind-uuid-del-1", "correlation_status": "Extracted"}
+
+        cur_mock.fetchone.side_effect = _fake_fetchone
+        conn_mock = MagicMock()
+        conn_mock.cursor.return_value.__enter__.return_value = cur_mock
+
+        res = main_mod._ingest_complaint_rows(
+            conn_mock,
+            [{
+                "ncrp_complaint_id": "TN-ARCHIVED-77",
+                "raw_narrative": "Paid via https://deleted-resubmit.example",
+                "suspect_details": "",
+            }],
+            source_file="pasted_text",
+            actor_id="TNCCW-TEST",
+            actor_role="analyst",
+            use_llm=False,
+            audit_action="LIVE_INVESTIGATION_INTAKE",
+        )
+        self.assertEqual(res["complaints_processed"], 1)
+        executed_sql = "\n".join(str(call.args[0]) for call in cur_mock.execute.call_args_list)
+        self.assertIn("DELETE FROM risk_assessments", executed_sql)
+        self.assertIn("is_archived = FALSE", executed_sql)
+        self.assertIn("archived_at = NULL", executed_sql)
+        self.assertIn("UPDATE indicators SET correlation_status = 'Extracted'", executed_sql)
+
+    def test_live_job_never_finishes_with_pending_or_running_stages(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app import main as main_mod
+
+        job_id = "test-no-pending-stage"
+        with main_mod._LIVE_JOBS_LOCK:
+            main_mod._LIVE_JOBS[job_id] = main_mod._new_live_job(job_id, "pasted_text")
+
+        conn_mock = MagicMock()
+        with patch("backend.app.main.get_db_conn", return_value=conn_mock), patch(
+            "backend.app.main._ingest_complaint_rows",
+            return_value={
+                "complaints_processed": 1,
+                "new_indicators_inserted": 1,
+                "warnings": [],
+                "results": [{
+                    "ncrp_complaint_id": "TN-INVARIANT-01",
+                    "language": "English",
+                    "warnings": [],
+                    "indicators_found": 1,
+                    "indicators": [{"type": "domain", "value": "social-only-or-filtered.example"}],
+                }],
+            },
+        ), patch(
+            "backend.app.main._execute_agentic_pipeline",
+            return_value={
+                "domains_evaluated": 0,
+                "skipped_already_assessed": False,
+                "existing_assessments": [],
+                "assessments": [],
+            },
+        ):
+            main_mod._run_live_investigation_worker(
+                job_id,
+                [{"ncrp_complaint_id": "TN-INVARIANT-01", "raw_narrative": "Link https://social-only-or-filtered.example", "suspect_details": ""}],
+                source_file="pasted_text",
+                input_meta={"format": "text"},
+                actor_id="TNCCW-TEST",
+                actor_role="analyst",
+                use_llm=False,
+                auto_scan=True,
+                force_rescan=False,
+            )
+
+        with main_mod._LIVE_JOBS_LOCK:
+            job = main_mod._LIVE_JOBS.pop(job_id)
+
+        self.assertEqual(job["status"], "completed")
+        for st in job["stages"]:
+            self.assertNotIn(st["status"], ("pending", "running"), msg=f"Stage left unfinished: {st}")
+
+    def test_cached_zone_b_append_preserves_evidence_vault_chain(self) -> None:
+        import json
+        from unittest.mock import MagicMock
+        from backend.app.agents.zone_b_client import save_zone_b_evidence
+        from backend.app.evidence.vault import verify_evidence_vault_integrity
+
+        rows = []
+
+        class ChainCur:
+            def __init__(self):
+                self._one = None
+                self._many = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=()):
+                s = " ".join(str(sql).split())
+                if "SELECT record_hash FROM evidence_vault ORDER BY captured_at DESC" in s:
+                    ordered = sorted(rows, key=lambda r: (r["captured_at"], r["id"]), reverse=True)
+                    self._one = {"record_hash": ordered[0]["record_hash"]} if ordered else None
+                elif "INSERT INTO evidence_vault" in s:
+                    rec_id = f"00000000-0000-0000-0000-00000000000{len(rows) + 1}"
+                    rows.append({
+                        "id": rec_id,
+                        "indicator_id": params[0],
+                        "original_url": params[1],
+                        "final_url": params[2],
+                        "http_status": params[3],
+                        "redirect_chain": json.loads(params[4]) if isinstance(params[4], str) else params[4],
+                        "capture_failure_reason": params[5],
+                        "page_title": params[6],
+                        "visible_text": params[7],
+                        "detected_elements": json.loads(params[8]) if isinstance(params[8], str) else params[8],
+                        "domain_intel": json.loads(params[9]) if isinstance(params[9], str) else params[9],
+                        "evidence_source": params[10],
+                        "complaint_reference": params[11],
+                        "payment_findings": json.loads(params[12]) if isinstance(params[12], str) else params[12],
+                        "manifest": json.loads(params[13]) if isinstance(params[13], str) else params[13],
+                        "manifest_sha256": params[14],
+                        "screenshot_path": params[15],
+                        "screenshot_sha256": params[16],
+                        "html_path": params[17],
+                        "html_sha256": params[18],
+                        "prev_record_hash": params[19],
+                        "record_hash": params[20],
+                        "captured_at": params[21],
+                    })
+                    self._one = {"id": rec_id}
+                elif "FROM evidence_vault ORDER BY captured_at ASC" in s:
+                    self._many = sorted(rows, key=lambda r: (r["captured_at"], r["id"]))
+                else:
+                    self._one = None
+                    self._many = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._many)
+
+        conn = MagicMock()
+        conn.cursor.side_effect = lambda: ChainCur()
+
+        save_zone_b_evidence(
+            conn,
+            "11111111-1111-1111-1111-111111111111",
+            "newer.invalid",
+            "https://newer.invalid",
+            {
+                "site_online": False,
+                "capture_failure_reason": "DNS resolution failure",
+                "redirect_chain": ["https://newer.invalid"],
+                "captured_at": "2026-12-23T12:00:00+00:00",
+                "cache_hit": False,
+            },
+            complaint_reference="TN-NEWER",
+        )
+        # Cached capture has a stale captured_at from 2020, yet cache_hit=True must append monotonically cleanly
+        save_zone_b_evidence(
+            conn,
+            "22222222-2222-2222-2222-222222222222",
+            "cached.invalid",
+            "https://cached.invalid",
+            {
+                "site_online": False,
+                "capture_failure_reason": "DNS resolution failure",
+                "redirect_chain": ["https://cached.invalid"],
+                "captured_at": "2020-01-01T00:00:00+00:00",
+                "cache_hit": True,
+            },
+            complaint_reference="TN-CACHED",
+        )
+        report = verify_evidence_vault_integrity(conn)
+        self.assertEqual(report["chain_integrity"], "INTACT")
+        self.assertFalse(report["tamper_detected"])
+
+    def test_frontend_polling_error_and_rescan_controls_present(self) -> None:
+        app_jsx = Path("frontend/src/App.jsx").read_text(encoding="utf-8")
+        self.assertIn("failLiveJob(`Polling failed (${pollRes.status}):", app_jsx)
+        self.assertIn("failLiveJob(`Polling failed:", app_jsx)
+        self.assertIn("Polling / Pipeline Error:", app_jsx)
+        self.assertIn("forceRescan: true", app_jsx)
+        self.assertIn("Re-scan", app_jsx)
+        self.assertNotIn("if (!pollRes.ok) break;", app_jsx)
+
 
 if __name__ == "__main__":
     unittest.main()
