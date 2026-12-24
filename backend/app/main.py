@@ -2056,14 +2056,44 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
             previously_reported_cnt = cur.fetchone()["cnt"]
             cur.execute(
                 """
-                SELECT COUNT(*) AS cnt FROM (
-                    SELECT DISTINCT LOWER(indicator_value) AS val
-                    FROM blacklist_entries
-                    WHERE status IN ('Confirmed Blacklisted', 'Reported', 'Suspected', 'blacklisted')
-                ) bl
+                SELECT
+                    (
+                        SELECT COUNT(*) FROM (
+                            SELECT DISTINCT LOWER(indicator_value) AS val
+                            FROM blacklist_entries
+                            WHERE status IN ('Confirmed Blacklisted', 'Reported', 'Suspected', 'blacklisted')
+                        ) bl
+                    ) AS cnt,
+                    (
+                        SELECT COUNT(DISTINCT i.id)
+                        FROM indicators i
+                        JOIN complaints c ON c.id = i.complaint_id
+                        WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                          AND (
+                            i.correlation_status = 'Blacklisted'
+                            OR EXISTS (
+                              SELECT 1
+                              FROM blacklist_entries b
+                              WHERE b.status IN ('Confirmed Blacklisted', 'Reported', 'Suspected', 'blacklisted')
+                                AND (
+                                  i.indicator_type = 'url'
+                                  OR (
+                                    LEFT(LOWER(b.indicator_value), 7) <> 'http://'
+                                    AND LEFT(LOWER(b.indicator_value), 8) <> 'https://'
+                                  )
+                                )
+                                AND (
+                                  LOWER(b.indicator_value) = LOWER(i.normalized_value)
+                                  OR LOWER(b.indicator_value) = LOWER(i.raw_value)
+                                )
+                            )
+                          )
+                    ) AS feed_matched_cnt
                 """
             )
-            blacklisted_cnt = cur.fetchone()["cnt"]
+            bl_row = cur.fetchone() or {}
+            blacklisted_cnt = bl_row.get("cnt", 0)
+            feed_matched_cnt = bl_row.get("feed_matched_cnt", 0)
             cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE COALESCE(c.is_archived, FALSE) = FALSE")
             assessments_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM risk_assessments r JOIN indicators i ON i.id = r.indicator_id JOIN complaints c ON c.id = i.complaint_id WHERE r.risk_level IN ('Critical', 'High') AND COALESCE(c.is_archived, FALSE) = FALSE")
@@ -2098,6 +2128,8 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
             "unique_domains": unique_domains_cnt,
             "previously_reported_domains": previously_reported_cnt,
             "blacklisted_indicators": blacklisted_cnt,
+            "threat_feed_urls_loaded": blacklisted_cnt,
+            "feed_matched_indicators": feed_matched_cnt,
             "domains_assessed": assessments_cnt,
             "critical_high_risk": high_risk_cnt,
             "officer_verified": verified_cnt,

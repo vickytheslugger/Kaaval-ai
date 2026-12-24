@@ -1031,6 +1031,51 @@ class TestLiveDemoReadiness(unittest.TestCase):
         self.assertIn("Re-scan", app_jsx)
         self.assertNotIn("if (!pollRes.ok) break;", app_jsx)
 
+    def test_dashboard_stats_separates_threat_feed_loaded_from_feed_matched_indicators(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app.auth import ROLE_PERMISSIONS, issue_access_token
+        from backend.app.security import rate_limiter
+
+        overview_jsx = Path("frontend/src/components/WorkflowOverview.jsx").read_text(encoding="utf-8")
+        self.assertNotIn("Blacklisted Indicators", overview_jsx)
+        self.assertIn("Threat-feed URLs loaded", overview_jsx)
+        self.assertIn("Feed-matched Indicators", overview_jsx)
+        self.assertIn("stats.threat_feed_urls_loaded", overview_jsx)
+        self.assertIn("stats.feed_matched_indicators", overview_jsx)
+
+        rate_limiter.reset()
+        token = issue_access_token({
+            "username": "analyst",
+            "role": "analyst",
+            "officer_id": "TNCCW-TEST",
+            "display_name": "Test Analyst",
+            "permissions": ROLE_PERMISSIONS["analyst"],
+        })
+        client = TestClient(app)
+
+        cur_mock = MagicMock()
+
+        def _fake_fetchone():
+            sql = " ".join(str(cur_mock.execute.call_args.args[0]).split()) if cur_mock.execute.call_args else ""
+            if "FROM blacklist_entries" in sql:
+                return {"cnt": 1500, "feed_matched_cnt": 3}
+            return {"cnt": 0}
+
+        cur_mock.fetchone.side_effect = _fake_fetchone
+        cur_mock.fetchall.return_value = []
+        conn_mock = MagicMock()
+        conn_mock.cursor.return_value.__enter__.return_value = cur_mock
+
+        with patch("backend.app.security.get_redis_client", return_value=None), patch(
+            "backend.app.main.get_db_conn", return_value=conn_mock
+        ):
+            r = client.get("/api/dashboard/stats", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(r.status_code, 200)
+        st = r.json()
+        self.assertEqual(st["threat_feed_urls_loaded"], 1500)
+        self.assertEqual(st["feed_matched_indicators"], 3)
+        self.assertEqual(st["blacklisted_indicators"], 1500)
+
 
 if __name__ == "__main__":
     unittest.main()

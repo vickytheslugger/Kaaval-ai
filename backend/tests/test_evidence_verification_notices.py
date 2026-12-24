@@ -217,6 +217,17 @@ class _InMemoryCursor:
             self._one = {"cnt": len({v["normalized_value"] for v in self.db.indicators.values() if v.get("indicator_type") == "domain"})}
             return
 
+        if "FROM indicators i JOIN complaints c" in norm and "EXISTS ( SELECT 1 FROM blacklist_entries" in norm:
+            self._one = {
+                "cnt": sum(
+                    1
+                    for v in self.db.indicators.values()
+                    if not (self.db.complaints.get(str(v.get("complaint_id")), {}).get("is_archived"))
+                    and v.get("correlation_status") == "Blacklisted"
+                )
+            }
+            return
+
         if "FROM blacklist_entries" in norm:
             self._one = {"cnt": 1}
             return
@@ -899,6 +910,8 @@ class EvidenceVerificationNoticesTests(unittest.TestCase):
                     "unique_domains",
                     "previously_reported_domains",
                     "blacklisted_indicators",
+                    "threat_feed_urls_loaded",
+                    "feed_matched_indicators",
                     "critical_high_risk",
                     "pending_verification",
                     "monitoring_alerts",
