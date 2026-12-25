@@ -40,6 +40,17 @@ class LLMClassificationSchema(BaseModel):
     uncertainty_reason: str = ""
 
 
+class LLMComplaintAssessmentSchema(BaseModel):
+    money_sent_or_lost: bool = False
+    amount_or_transfer_quote: str = ""
+    threat_coercion_or_deception: bool = False
+    context_quote: str = ""
+    benign_routine_transaction_or_advisory: bool = False
+    suggested_fraud_category: str = "Suspicious website - category undetermined"
+    confidence: float = Field(ge=0.0, le=1.0, default=0.55)
+    summary: str = ""
+
+
 def is_local_ollama_endpoint(base_url: Optional[str] = None) -> bool:
     """
     Verify that Ollama URL points strictly to a local host so sensitive complaint
@@ -284,4 +295,99 @@ def classify_with_local_ollama(
         }
     except Exception as exc:
         logger.info("Local AI classification fallback triggered: %s", exc)
+        return fallback
+
+
+def _is_quote_grounded(source_text: str, quote: str) -> bool:
+    """Verify an LLM evidence quote is genuinely present in source_text (normalized whitespace/case)."""
+    q_norm = re.sub(r"\s+", " ", (quote or "").strip().lower())
+    if len(q_norm) < 3:
+        return False
+    src_norm = re.sub(r"\s+", " ", (source_text or "").strip().lower())
+    if q_norm in src_norm:
+        return True
+    # Fallback: check that >=2 significant tokens from the quote appear verbatim in source_text
+    tokens = [t for t in re.findall(r"[a-z0-9\u0b80-\u0bff]{3,}", q_norm)]
+    if len(tokens) >= 2:
+        matched = sum(1 for t in tokens if t in src_norm)
+        return matched >= max(2, (len(tokens) + 1) // 2)
+    return False
+
+
+def assess_complaint_semantics_with_ollama(
+    narrative: str,
+    valid_categories: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Use local Ollama to semantically assess multilingual (English/Tamil/Tanglish) complaints for:
+    - money transferred or lost under payment/debit
+    - threat, coercion, impersonation, or deceptive pretext (e.g., digital arrest, matrimony gift)
+    - routine benign transactions or public advisories (which must NOT be flagged as fraud)
+    All boolean assertions require grounded verbatim quotes from the complaint narrative.
+    """
+    clean_narr = sanitize_ai_input(narrative, 1500)
+    fallback: Dict[str, Any] = {
+        "ai_used": False,
+        "ai_fallback_used": True,
+        "money_sent_or_lost": False,
+        "threat_coercion_or_deception": False,
+        "benign_routine": False,
+        "amount_or_transfer_quote": "",
+        "context_quote": "",
+        "suggested_fraud_category": None,
+        "confidence": 0.0,
+        "summary": "",
+    }
+    if not clean_narr:
+        return fallback
+
+    cats = list(valid_categories or [])
+    cat_block = f"Choose suggested_fraud_category from: {json.dumps(cats)}\n" if cats else ""
+    prompt = (
+        "You are a Tamil Nadu Police Cyber Crime Wing triage analyst evaluating a complaint written in "
+        "English, Tamil, or Tanglish (Tamil in Latin script).\n"
+        "Analyze ONLY what is written in the complaint:\n"
+        "1. money_sent_or_lost: true ONLY if the victim transferred, paid, deposited, sent, or lost money/crypto/fee.\n"
+        "2. threat_coercion_or_deception: true ONLY if money or OTP/details were solicited/sent under threat, arrest/police/customs coercion, blackmail, impersonation, matrimony/gift/parcel/task/investment deception, or scam non-delivery/blocking.\n"
+        "3. benign_routine_transaction_or_advisory: true if this is a normal legitimate bill payment, utility/hospital/rent/split payment, courier delay query without fee scam, official portal status check, or public scam awareness advisory.\n"
+        "4. amount_or_transfer_quote & context_quote: MUST be exact short substrings copied verbatim from the complaint text proving points 1 and 2 (leave empty string if false).\n"
+        f"{cat_block}"
+        "Never treat a normal bill payment, normal receipt, or awareness advisory as fraud.\n\n"
+        f"Complaint text:\n{clean_narr}"
+    )
+
+    try:
+        schema = LLMComplaintAssessmentSchema.model_json_schema()
+        if cats:
+            props = schema.get("properties") or {}
+            if "suggested_fraud_category" in props:
+                props["suggested_fraud_category"]["enum"] = cats
+        raw_obj = _post_ollama_chat_with_retry(
+            messages=[{"role": "user", "content": prompt}],
+            json_schema=schema,
+            timeout_seconds=float(os.getenv("OLLAMA_COMPLAINT_TIMEOUT_SECONDS", "15.0")),
+            max_retries=1,
+        )
+        parsed = LLMComplaintAssessmentSchema.model_validate(raw_obj)
+        money_ok = bool(parsed.money_sent_or_lost and _is_quote_grounded(clean_narr, parsed.amount_or_transfer_quote))
+        context_ok = bool(parsed.threat_coercion_or_deception and _is_quote_grounded(clean_narr, parsed.context_quote))
+        benign_flag = bool(parsed.benign_routine_transaction_or_advisory)
+        if benign_flag and not (money_ok and context_ok):
+            money_ok = False
+            context_ok = False
+        cat = parsed.suggested_fraud_category if (not cats or parsed.suggested_fraud_category in cats) else None
+        return {
+            "ai_used": True,
+            "ai_fallback_used": False,
+            "money_sent_or_lost": money_ok,
+            "threat_coercion_or_deception": context_ok,
+            "benign_routine": benign_flag,
+            "amount_or_transfer_quote": parsed.amount_or_transfer_quote.strip() if money_ok else "",
+            "context_quote": parsed.context_quote.strip() if context_ok else "",
+            "suggested_fraud_category": cat,
+            "confidence": round(min(0.95, max(0.0, float(parsed.confidence))), 3),
+            "summary": (parsed.summary or "").strip()[:300],
+        }
+    except Exception as exc:
+        logger.info("Local AI complaint semantic assessment fallback triggered: %s", exc)
         return fallback

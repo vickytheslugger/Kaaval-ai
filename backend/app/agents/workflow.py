@@ -1352,6 +1352,7 @@ def legal_drafting_agent_node(state: InvestigationState) -> InvestigationState:
         "details": {
             "assessment_id": assessment["assessment_id"],
             "risk_level": assessment["risk_level"],
+            "overall_pct": (assessment.get("score_explanation") or {}).get("overall_pct"),
             "website_risk_pct": assessment["website_risk_pct"],
             "payment_risk_pct": assessment["payment_risk_pct"],
             "website_applicable_rules_count": assessment.get("website_applicable_rules_count"),
@@ -1574,7 +1575,7 @@ def run_complaint_only_investigation(
 
     cfg = load_rules()
     thresholds = cfg["thresholds"]
-    complaint_res = score_complaint_risk(narrative=narrative, payment_intel=None, rules=cfg)
+    complaint_res = score_complaint_risk(narrative=narrative, payment_intel=None, rules=cfg, use_llm=use_llm)
     corr_sig = compute_correlation_signals(conn, indicator_id, {})
     pay_res = score_payment_risk(
         domain="",
@@ -1603,7 +1604,12 @@ def run_complaint_only_investigation(
     )
     risk_level = overall_eval["risk_level"]
     fraud_context = extract_narrative_fraud_context(narrative)
-    fraud_type = fraud_context if fraud_context != "None detected" else "Other cyber-fraud incident"
+    llm_cat = complaint_res.get("ai_complaint_category")
+    fraud_type = (
+        fraud_context
+        if fraud_context != "None detected"
+        else (llm_cat if (llm_cat and llm_cat not in ("Suspicious website - category undetermined", "Benign/legitimate website")) else "Other cyber-fraud incident")
+    )
     ai_website_type = f"No Website ({indicator_type}) — Non-Web Complaint"
     confidence = 0.85 if complaint_res["complaint_red_flags"] else 0.55
     action_rec = (
@@ -1667,6 +1673,7 @@ def run_complaint_only_investigation(
                 "non_website_case": True,
                 "indicator_type": indicator_type,
                 "risk_level": risk_level,
+                "overall_pct": overall_eval["overall_pct"],
                 "website_risk_pct": 0.0,
                 "payment_risk_pct": pay_res["payment_risk_pct"],
                 "complaint_risk_pct": complaint_res["complaint_risk_pct"],
@@ -1678,6 +1685,8 @@ def run_complaint_only_investigation(
                 "action_recommended": action_rec,
                 "ai_fraud_type": fraud_type,
                 "ai_confidence": confidence,
+                "ai_complaint_used": bool(complaint_res.get("ai_complaint_used")),
+                "ai_fallback_used": not bool(complaint_res.get("ai_complaint_used")),
                 "decision_log": dlog,
             },
             "sub_actions": [],

@@ -535,7 +535,7 @@ def list_complaints(
                 """
                 SELECT c.id, c.ncrp_complaint_id, c.raw_narrative, c.source_file, c.ingested_at,
                        COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', 'EN/TA/Tanglish') AS language_tag,
-                       COUNT(DISTINCT i.id) AS indicator_count,
+                       COUNT(DISTINCT CASE WHEN i.indicator_type != 'complaint_report' THEN i.id END) AS indicator_count,
                        COUNT(DISTINCT CASE WHEN i.indicator_type = 'domain' THEN i.normalized_value END) AS domain_count,
                        COUNT(DISTINCT CASE WHEN i.indicator_type IN ('upi_id', 'bank_acc', 'ifsc', 'crypto_wallet') THEN i.normalized_value END) AS payment_indicator_count,
                        COALESCE(ARRAY_AGG(DISTINCT i.normalized_value) FILTER (WHERE i.indicator_type = 'domain'), '{}') AS domains,
@@ -544,7 +544,8 @@ def list_complaints(
                            FROM risk_assessments r2
                            JOIN indicators i2 ON i2.id = r2.indicator_id
                            WHERE i2.complaint_id = c.id
-                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           ORDER BY CASE r2.risk_level WHEN 'Critical' THEN 4 WHEN 'High' THEN 3 WHEN 'Medium' THEN 2 ELSE 1 END DESC,
+                                    r2.website_risk_pct DESC NULLS LAST, r2.id DESC
                            LIMIT 1
                        ) AS primary_assessment_id,
                        (
@@ -552,7 +553,8 @@ def list_complaints(
                            FROM risk_assessments r2
                            JOIN indicators i2 ON i2.id = r2.indicator_id
                            WHERE i2.complaint_id = c.id
-                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           ORDER BY CASE r2.risk_level WHEN 'Critical' THEN 4 WHEN 'High' THEN 3 WHEN 'Medium' THEN 2 ELSE 1 END DESC,
+                                    r2.website_risk_pct DESC NULLS LAST, r2.id DESC
                            LIMIT 1
                        ) AS primary_risk_level,
                        (
@@ -560,9 +562,19 @@ def list_complaints(
                            FROM risk_assessments r2
                            JOIN indicators i2 ON i2.id = r2.indicator_id
                            WHERE i2.complaint_id = c.id
-                           ORDER BY r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           ORDER BY CASE r2.risk_level WHEN 'Critical' THEN 4 WHEN 'High' THEN 3 WHEN 'Medium' THEN 2 ELSE 1 END DESC,
+                                    r2.website_risk_pct DESC NULLS LAST, r2.id DESC
                            LIMIT 1
-                       ) AS primary_verification_status
+                       ) AS primary_verification_status,
+                       (
+                           SELECT r2.agent_trace
+                           FROM risk_assessments r2
+                           JOIN indicators i2 ON i2.id = r2.indicator_id
+                           WHERE i2.complaint_id = c.id
+                           ORDER BY CASE r2.risk_level WHEN 'Critical' THEN 4 WHEN 'High' THEN 3 WHEN 'Medium' THEN 2 ELSE 1 END DESC,
+                                    r2.website_risk_pct DESC NULLS LAST, r2.id DESC
+                           LIMIT 1
+                       ) AS primary_agent_trace
                 FROM complaints c
                 LEFT JOIN indicators i ON i.complaint_id = c.id
                 WHERE COALESCE(c.is_archived, FALSE) = FALSE
@@ -588,9 +600,15 @@ def list_complaints(
                 r["under_monitoring"] = um
                 r["previously_actioned"] = pa
                 r["operational_statuses"] = ops
-                cr = score_complaint_risk(r.get("raw_narrative") or "")
-                r["complaint_risk_pct"] = cr["complaint_risk_pct"]
-                r["complaint_risk_level"] = cr["complaint_risk_level"]
+                ptrace = r.pop("primary_agent_trace", None)
+                pld = (ptrace[-1].get("details") or {}) if (isinstance(ptrace, list) and ptrace) else {}
+                if "complaint_risk_pct" in pld:
+                    r["complaint_risk_pct"] = pld.get("complaint_risk_pct", 0.0)
+                    r["complaint_risk_level"] = pld.get("complaint_risk_level", "Low")
+                else:
+                    cr = score_complaint_risk(r.get("raw_narrative") or "")
+                    r["complaint_risk_pct"] = cr["complaint_risk_pct"]
+                    r["complaint_risk_level"] = cr["complaint_risk_level"]
             return rows
     finally:
         conn.close()
@@ -610,6 +628,7 @@ def list_indicators(
                 FROM indicators i
                 JOIN complaints c ON c.id = i.complaint_id
                 WHERE COALESCE(c.is_archived, FALSE) = FALSE
+                  AND i.indicator_type != 'complaint_report'
                 ORDER BY i.first_seen DESC
                 LIMIT %s
                 """,
@@ -826,6 +845,51 @@ def _execute_agentic_pipeline(
                 )
                 non_web_rows = [dict(r) for r in (cur.fetchall() or [])]
 
+            # Narrative-only targeted complaints (e.g. Tanglish digital arrest or matrimony gift with 0 explicit IOCs)
+            narrative_only_rows: List[Dict[str, Any]] = []
+            if (complaint_id or complaint_ids) and not (not force_rescan and existing_assessments):
+                found_cids = {str(r["complaint_id"]) for r in domains} | {str(r["complaint_id"]) for r in non_web_rows}
+                ncrp_list = list(complaint_ids) if complaint_ids else [complaint_id]
+                cur.execute(
+                    """
+                    SELECT c.id AS complaint_id, c.ncrp_complaint_id, c.raw_narrative
+                    FROM complaints c
+                    WHERE c.ncrp_complaint_id = ANY(%s)
+                      AND COALESCE(c.is_archived, FALSE) = FALSE
+                      AND NOT EXISTS (
+                          SELECT 1 FROM indicators i_other
+                          WHERE i_other.complaint_id = c.id
+                            AND i_other.indicator_type != 'complaint_report'
+                      )
+                    """,
+                    (ncrp_list,),
+                )
+                for crow in (cur.fetchall() or []):
+                    cid_str = str(crow["complaint_id"])
+                    if cid_str in found_cids:
+                        continue
+                    cur.execute(
+                        """
+                        INSERT INTO indicators (complaint_id, indicator_type, raw_value, normalized_value, correlation_status)
+                        VALUES (%s, 'complaint_report', %s, %s, 'New')
+                        ON CONFLICT (complaint_id, indicator_type, normalized_value)
+                        DO UPDATE SET last_seen = NOW()
+                        RETURNING id
+                        """,
+                        (crow["complaint_id"], crow["ncrp_complaint_id"], crow["ncrp_complaint_id"]),
+                    )
+                    ind_id = cur.fetchone()["id"]
+                    narrative_only_rows.append({
+                        "indicator_id": ind_id,
+                        "complaint_id": crow["complaint_id"],
+                        "indicator_type": "complaint_report",
+                        "indicator_raw_value": crow["ncrp_complaint_id"],
+                        "target_value": crow["ncrp_complaint_id"],
+                        "correlation_status": "New",
+                        "ncrp_complaint_id": crow["ncrp_complaint_id"],
+                        "raw_narrative": crow["raw_narrative"],
+                    })
+
         for row in domains:
             dom = row["domain"]
             url = _resolve_target_url_for_complaint(conn, row, dom)
@@ -846,7 +910,7 @@ def _execute_agentic_pipeline(
             )
             results.append(assessment)
 
-        for nw in non_web_rows:
+        for nw in [*non_web_rows, *narrative_only_rows]:
             t_val = str(nw.get("target_value") or "")
             t_type = str(nw.get("indicator_type") or "phone")
             t_status = lookup_threat_intelligence(conn, t_val, indicator_type=t_type).get("status", "Not Found")
@@ -1013,7 +1077,7 @@ def _run_live_investigation_worker(
             for ind in (r.get("indicators") or [])
             if ind["type"] in ("domain", "upi_id", "crypto_wallet", "bank_acc", "phone", "social_handle", "ifsc", "email")
         ]
-        if auto_scan and (domains or actionable_indicators) and cids:
+        if auto_scan and cids:
             def _on_progress(stage: str, status: str, message: str, details: Dict[str, Any]) -> None:
                 _update_live_stage(job_id, stage, status, message, details)
                 if details.get("warnings"):
@@ -1396,7 +1460,8 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
             """, (sorted(SOCIAL_PLATFORM_DOMAINS),))
             rows = [dict(r) for r in cur.fetchall()]
             op_map = get_domain_operational_statuses(conn, [r.get("domain") for r in rows if r.get("domain")])
-            from backend.app.scoring.risk_engine import score_complaint_risk
+            from backend.app.scoring.risk_engine import _level_from_pct, load_rules, score_complaint_risk
+            thresholds = load_rules()["thresholds"]
             for r in rows:
                 key = str(r.get("domain") or "").lower().removeprefix("www.")
                 op = op_map.get(key, {})
@@ -1416,7 +1481,7 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     r["complaint_risk_pct"] = cr["complaint_risk_pct"]
                     r["complaint_risk_level"] = cr["complaint_risk_level"]
                 se = ld.get("score_explanation") if isinstance(ld.get("score_explanation"), dict) else {}
-                r["overall_risk_pct"] = float(
+                ov_pct = float(
                     ld.get("overall_pct")
                     if ld.get("overall_pct") is not None
                     else (
@@ -1429,6 +1494,10 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                         )
                     )
                 )
+                if ld.get("blacklist_only_match"):
+                    ov_pct = min(ov_pct, round(max(0.0, float(thresholds["low_max"]) - 0.01), 2))
+                r["overall_risk_pct"] = round(ov_pct, 2)
+                r["risk_level"] = _level_from_pct(r["overall_risk_pct"], thresholds)
                 r.pop("raw_narrative", None)
             return rows
     finally:
@@ -1777,17 +1846,7 @@ class NodalApprovalRequest(BaseModel):
     decision: str = "Approved"  # Approved | Rejected
     remarks: str = ""
 
-@app.post("/api/assessments/{assessment_id}/generate-legal")
-def generate_legal_pack(
-    assessment_id: str,
-    current_user: dict = Depends(require_permissions("notices:generate")),
-    _: None = Depends(rate_limit("legal", 30, 60)),
-):
-    conn = get_db_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
+_LEGAL_ASSESSMENT_SELECT_SQL = """
                 SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, c.raw_narrative,
                        i.indicator_type, i.normalized_value AS domain,
                        e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
@@ -1799,9 +1858,104 @@ def generate_legal_pack(
                 JOIN complaints c ON c.id = i.complaint_id
                 LEFT JOIN evidence_vault e ON e.id = r.evidence_id
                 WHERE r.id = %s
-                """,
-                (assessment_id,),
+                """
+
+
+def _build_legal_notice_payload(
+    conn,
+    rec: Dict[str, Any],
+    *,
+    nodal_status_override: Optional[str] = None,
+    nodal_approved_by_override: Optional[str] = None,
+    nodal_remarks_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build identical, evidence-bounded notice payload for both approve-takedown and generate-legal."""
+    from backend.app.scoring.risk_engine import _level_from_pct, load_rules, score_complaint_risk
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT indicator_type, normalized_value
+            FROM indicators
+            WHERE complaint_id = %s
+              AND indicator_type IN ('upi_id', 'phone', 'bank_acc', 'ifsc', 'crypto_wallet', 'email')
+            ORDER BY first_seen ASC
+            """,
+            (rec["complaint_uuid"],),
+        )
+        linked_rows = cur.fetchall()
+
+    dom_intel = rec.get("domain_intel") or {}
+    trace_rows = rec.get("agent_trace") if isinstance(rec.get("agent_trace"), list) else []
+    last_details = (trace_rows[-1].get("details") or {}) if trace_rows else {}
+    score_exp = last_details.get("score_explanation") if isinstance(last_details.get("score_explanation"), dict) else {}
+
+    if "complaint_risk_pct" in last_details:
+        cmp_pct = float(last_details.get("complaint_risk_pct") or 0.0)
+        cmp_level = last_details.get("complaint_risk_level") or "Low"
+        cmp_flags = last_details.get("complaint_red_flags") or []
+    else:
+        cr = score_complaint_risk(rec.get("raw_narrative") or "")
+        cmp_pct = float(cr["complaint_risk_pct"])
+        cmp_level = cr["complaint_risk_level"]
+        cmp_flags = cr["complaint_red_flags"]
+
+    thresholds = load_rules()["thresholds"]
+    ov_pct = float(
+        last_details.get("overall_pct")
+        if last_details.get("overall_pct") is not None
+        else (
+            score_exp.get("overall_pct")
+            if score_exp.get("overall_pct") is not None
+            else max(
+                float(rec.get("website_risk_pct") or 0.0),
+                float(rec.get("payment_risk_pct") or 0.0),
+                cmp_pct,
             )
+        )
+    )
+    if last_details.get("blacklist_only_match"):
+        ov_pct = min(ov_pct, round(max(0.0, float(thresholds["low_max"]) - 0.01), 2))
+    ov_pct = round(ov_pct, 2)
+
+    payload = dict(rec)
+    payload["site_online"] = bool(rec.get("http_status") is not None and not rec.get("capture_failure_reason"))
+    payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
+    payload["hosting_ip"] = dom_intel.get("ip")
+    payload["registrar"] = dom_intel.get("registrar")
+    payload["asn"] = dom_intel.get("asn")
+    payload["hosting_provider"] = dom_intel.get("hosting_provider")
+    payload["score_explanation"] = score_exp
+    payload["overall_risk_pct"] = ov_pct
+    payload["risk_level"] = _level_from_pct(ov_pct, thresholds)
+    payload["complaint_risk_pct"] = cmp_pct
+    payload["complaint_risk_level"] = cmp_level
+    payload["complaint_red_flags"] = cmp_flags
+    payload["linked_upi_ids"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "upi_id"]
+    payload["linked_phones"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "phone"]
+    payload["linked_bank_accounts"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "bank_acc"]
+    payload["linked_ifsc_codes"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "ifsc"]
+    payload["linked_crypto_wallets"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "crypto_wallet"]
+    payload["linked_emails"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "email"]
+    if nodal_status_override is not None:
+        payload["nodal_approval_status"] = nodal_status_override
+    if nodal_approved_by_override is not None:
+        payload["nodal_approved_by"] = nodal_approved_by_override
+    if nodal_remarks_override is not None:
+        payload["nodal_remarks"] = nodal_remarks_override
+    return payload
+
+
+@app.post("/api/assessments/{assessment_id}/generate-legal")
+def generate_legal_pack(
+    assessment_id: str,
+    current_user: dict = Depends(require_permissions("notices:generate")),
+    _: None = Depends(rate_limit("legal", 30, 60)),
+):
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_LEGAL_ASSESSMENT_SELECT_SQL, (assessment_id,))
             rec = cur.fetchone()
             if not rec:
                 raise HTTPException(status_code=404, detail="Assessment not found")
@@ -1820,37 +1974,7 @@ def generate_legal_pack(
                     detail="Nodal Approval Gate: Authorised Nodal Officer (DIG) approval is required before generating final enforcement-ready draft notices.",
                 )
 
-            cur.execute(
-                """
-                SELECT indicator_type, normalized_value
-                FROM indicators
-                WHERE complaint_id = %s
-                  AND indicator_type IN ('upi_id', 'phone', 'bank_acc', 'ifsc', 'crypto_wallet', 'email')
-                ORDER BY first_seen ASC
-                """,
-                (rec["complaint_uuid"],),
-            )
-            linked_rows = cur.fetchall()
-
-            dom_intel = rec.get("domain_intel") or {}
-            trace_rows = rec.get("agent_trace") if isinstance(rec.get("agent_trace"), list) else []
-            last_details = (trace_rows[-1].get("details") or {}) if trace_rows else {}
-            payload = dict(rec)
-            payload["site_online"] = bool(rec.get("http_status") is not None and not rec.get("capture_failure_reason"))
-            payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
-            payload["hosting_ip"] = dom_intel.get("ip")
-            payload["registrar"] = dom_intel.get("registrar")
-            payload["asn"] = dom_intel.get("asn")
-            payload["hosting_provider"] = dom_intel.get("hosting_provider")
-            payload["score_explanation"] = last_details.get("score_explanation") or {}
-            payload["complaint_risk_pct"] = last_details.get("complaint_risk_pct", 0.0)
-            payload["complaint_risk_level"] = last_details.get("complaint_risk_level", "Low")
-            payload["complaint_red_flags"] = last_details.get("complaint_red_flags") or []
-            payload["linked_upi_ids"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "upi_id"]
-            payload["linked_phones"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "phone"]
-            payload["linked_bank_accounts"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "bank_acc"]
-            payload["linked_ifsc_codes"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "ifsc"]
-            payload["linked_emails"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "email"]
+            payload = _build_legal_notice_payload(conn, rec)
 
             sec63_path = generate_section_63_bsa_certificate(payload)
             sec94_path = generate_section_94_bnss_notice(payload)
@@ -1913,21 +2037,7 @@ def approve_sec79_takedown(
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT r.*, c.ncrp_complaint_id, i.normalized_value AS domain,
-                       e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
-                       e.domain_intel, e.evidence_source, e.complaint_reference, e.payment_findings,
-                       e.manifest, e.manifest_sha256, e.screenshot_sha256, e.html_sha256,
-                       e.prev_record_hash, e.record_hash, e.captured_at
-                FROM risk_assessments r
-                JOIN indicators i ON i.id = r.indicator_id
-                JOIN complaints c ON c.id = i.complaint_id
-                LEFT JOIN evidence_vault e ON e.id = r.evidence_id
-                WHERE r.id = %s
-                """,
-                (assessment_id,),
-            )
+            cur.execute(_LEGAL_ASSESSMENT_SELECT_SQL, (assessment_id,))
             rec = cur.fetchone()
             if not rec:
                 raise HTTPException(status_code=404, detail="Assessment not found")
@@ -1963,16 +2073,13 @@ def approve_sec79_takedown(
         sec79_path = None
         sec79_pdf_path = None
         if decision == "Approved":
-            dom_intel = rec.get("domain_intel") or {}
-            payload = dict(rec)
-            payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
-            payload["hosting_ip"] = dom_intel.get("ip")
-            payload["registrar"] = dom_intel.get("registrar")
-            payload["asn"] = dom_intel.get("asn")
-            payload["hosting_provider"] = dom_intel.get("hosting_provider")
-            payload["nodal_approval_status"] = "Approved"
-            payload["nodal_approved_by"] = approver
-            payload["nodal_remarks"] = approval.remarks
+            payload = _build_legal_notice_payload(
+                conn,
+                rec,
+                nodal_status_override="Approved",
+                nodal_approved_by_override=approver,
+                nodal_remarks_override=approval.remarks,
+            )
             sec79_path = generate_section_79_notice(payload)
             sec79_pdf_path = (os.path.splitext(sec79_path)[0] + ".pdf") if sec79_path else None
 
@@ -2048,7 +2155,8 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
             rows = cur.fetchall()
 
         records = []
-        from backend.app.scoring.risk_engine import score_complaint_risk
+        from backend.app.scoring.risk_engine import _level_from_pct, load_rules, score_complaint_risk
+        thresholds = load_rules()["thresholds"]
         for row in rows:
             pay_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["payment_red_flags"] or [])]
             web_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["website_red_flags"] or [])]
@@ -2072,6 +2180,10 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                     )
                 )
             )
+            if ld.get("blacklist_only_match"):
+                overall_pct = min(overall_pct, round(max(0.0, float(thresholds["low_max"]) - 0.01), 2))
+            overall_pct = round(overall_pct, 2)
+            aligned_level = _level_from_pct(overall_pct, thresholds)
             raw_rec = {
                 "Complaint ID": row["ncrp_complaint_id"],
                 "URL": row["original_url"],
@@ -2090,7 +2202,7 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 "Payment Red Flags": f"{len(pay_flags)} | " + "; ".join(pay_flags),
                 "Website Red Flags": f"{len(web_flags)} | " + "; ".join(web_flags),
                 "Red-Flag Percentage": f"Overall: {overall_pct}% (Web: {row['website_risk_pct']}% | Pay: {row['payment_risk_pct']}% | Cmp: {cmp_pct}%)",
-                "Risk Level": row["risk_level"],
+                "Risk Level": aligned_level,
                 "AI Confidence": row["ai_confidence"],
                 "Evidence Available": "Yes" if row["record_hash"] else "No",
                 "Human Verification": row["officer_verification_status"],
@@ -2169,7 +2281,7 @@ def get_dashboard_stats(current_user: dict = Depends(require_permissions("invest
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS cnt FROM complaints WHERE COALESCE(is_archived, FALSE) = FALSE")
             complaints_cnt = cur.fetchone()["cnt"]
-            cur.execute("SELECT COUNT(*) AS cnt FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE COALESCE(c.is_archived, FALSE) = FALSE")
+            cur.execute("SELECT COUNT(*) AS cnt FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE COALESCE(c.is_archived, FALSE) = FALSE AND i.indicator_type != 'complaint_report'")
             extracted_indicators_cnt = cur.fetchone()["cnt"]
             cur.execute("SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT i.normalized_value FROM indicators i JOIN complaints c ON c.id = i.complaint_id WHERE i.indicator_type = 'domain' AND COALESCE(c.is_archived, FALSE) = FALSE) d")
             unique_domains_cnt = cur.fetchone()["cnt"]
@@ -2341,18 +2453,19 @@ def get_assessment_detail(
             data["related_domain_investigations"] = last_details.get("related_domain_investigations") or []
             data["deep_payment_analysis"] = last_details.get("deep_payment_analysis") or {}
             data["score_explanation"] = last_details.get("score_explanation") or {}
+            from backend.app.scoring.risk_engine import _level_from_pct, load_rules, score_complaint_risk
+            thresholds = load_rules()["thresholds"]
             if "complaint_risk_pct" in last_details:
                 data["complaint_risk_pct"] = last_details.get("complaint_risk_pct", 0.0)
                 data["complaint_risk_level"] = last_details.get("complaint_risk_level", "Low")
                 data["complaint_red_flags"] = last_details.get("complaint_red_flags") or []
             else:
-                from backend.app.scoring.risk_engine import score_complaint_risk
                 cr = score_complaint_risk(data.get("raw_narrative") or "")
                 data["complaint_risk_pct"] = cr["complaint_risk_pct"]
                 data["complaint_risk_level"] = cr["complaint_risk_level"]
                 data["complaint_red_flags"] = cr["complaint_red_flags"]
             se_det = data.get("score_explanation") if isinstance(data.get("score_explanation"), dict) else {}
-            data["overall_risk_pct"] = float(
+            ov_det = float(
                 last_details.get("overall_pct")
                 if last_details.get("overall_pct") is not None
                 else (
@@ -2365,6 +2478,10 @@ def get_assessment_detail(
                     )
                 )
             )
+            if last_details.get("blacklist_only_match"):
+                ov_det = min(ov_det, round(max(0.0, float(thresholds["low_max"]) - 0.01), 2))
+            data["overall_risk_pct"] = round(ov_det, 2)
+            data["risk_level"] = _level_from_pct(data["overall_risk_pct"], thresholds)
             data["payment_labeled_indicators"] = (
                 last_details.get("payment_labeled_indicators")
                 or (data.get("payment_findings") or {}).get("labeled_indicators")

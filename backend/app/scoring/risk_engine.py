@@ -5,7 +5,10 @@ from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 
 from backend.app.agents.correlator import correlate_infrastructure_and_redirects
-from backend.app.agents.local_ai import classify_with_local_ollama
+from backend.app.agents.local_ai import (
+    assess_complaint_semantics_with_ollama,
+    classify_with_local_ollama,
+)
 from backend.app.agents.platforms import (
     is_non_correlatable_domain,
     is_official_government_domain,
@@ -1161,29 +1164,18 @@ def score_payment_risk(
     }
 
 
-def score_complaint_risk(
+def _extract_complaint_signals(
     narrative: str,
     payment_intel: Optional[Dict[str, Any]] = None,
-    rules: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Score victim-report risk independently of website capture availability using:
-    - Reported money lost / debit amounts / UTR references (CMP_01)
-    - OTP / PIN / CVV / credential or remote-access compromise (CMP_02)
-    - Suspect payment IDs / bank accounts / IFSC / crypto wallets in the report (CMP_03)
-    - Coercion / impersonation / urgency lure indicators (CMP_04)
+    Extract structural financial-transfer, coercion/threat, deception/pretext, and
+    benign routine-bill signals from a multilingual complaint without leaking webpage handles.
     """
-    cfg = rules or load_rules()
-    thresholds = cfg["thresholds"]
     text = (narrative or "").strip()
     low = text.lower()
-    if not text:
-        return {
-            "complaint_risk_pct": 0.0,
-            "complaint_risk_level": "Low",
-            "complaint_red_flags": [],
-            "complaint_score_breakdown": "0.0 / 100.0 = 0.0% (no complaint text)",
-        }
+    low_prose = re.sub(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\b", " ", low)
+    low_prose = re.sub(r"https?://\S+", " ", low_prose)
 
     pay_ids = (payment_intel or {}).get("identifiers") or {}
     vpas = list(pay_ids.get("upi_vpas") or [])
@@ -1196,79 +1188,48 @@ def score_complaint_risk(
         banks, ifscs, _ = _extract_bank_accounts(text)
         cryptos, _ = _extract_crypto_addresses(text)
 
-    # Mask email/UPI/URL identifiers when scanning prose verbs so handles like '*.pay@okaxis' do not act as verbs
-    low_prose = re.sub(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\b", " ", low)
-    low_prose = re.sub(r"https?://\S+", " ", low_prose)
-
-    # General advisory / educational / zero-loss check prevents false positives on awareness advisories or delivery delays
-    is_advisory_notice = _has_any_pattern(low, ADVISORY_AWARENESS_PATTERNS)
-    hard_theft_hit = _has_any_pattern(low_prose, [
-        r"\b(?:lost|stole|stolen|debited|deducted|drained|draining|defrauded|swindled|duped|cheated|siphoned|robbed|scammed|scammer|vanished|unauthorised|unauthorized|extort\w*|blackmail\w*)\b",
-        r"\b(?:return\s+varala|kaasu\s+pochu|pochu|pochudhu|emath\w*|katta\s+sonnanga|empty\s+aayiduch\w*|kaali\s+aayiduch\w*|block\s+pannitanga|cheat\s+pannitanga)\b",
-        r"\bnever\s+(?:shipped|delivered|received|refunded)\b",
-        r"\b(?:blocked\s+access|withdrawal\s+(?:blocked|locked|frozen)|locked\s+withdrawal)\b",
-        r"போய்விட்டது|கழிந்தது|கழிக்கப்பட்டது|பறிபோனது|நஷ்டம்|ஏமாற்றி|ஏமாற்ற|மோசடி|இழந்தேன்",
-    ])
-    benign_delay_context = bool(
-        re.search(r"\b(?:delivery\s+delayed|delayed\s+by|portal\s+downtime|site\s+slow|tracking\s+status|branch\s+locator|certificate\s+application)\b", low_prose)
-        and not hard_theft_hit
-    )
-
-    # Extract reported monetary amounts & UTR/transaction numbers
-    amount_matches = re.findall(r"(?:rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", low)
-    max_amount = 0.0
-    for amt_str in amount_matches:
+    # Extract INR / USD / crypto amounts and transaction/UTR references
+    inr_matches = re.findall(r"(?:^|[^\w])(?:rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", low)
+    usd_matches = re.findall(r"\b([\d,]+(?:\.\d{1,2})?)\s*(?:usd|usdt)\b|\$\s*([\d,]+(?:\.\d{1,2})?)", low)
+    max_inr = 0.0
+    for amt_str in inr_matches:
         try:
-            max_amount = max(max_amount, float(amt_str.replace(",", "")))
+            max_inr = max(max_inr, float(amt_str.replace(",", "")))
         except ValueError:
             pass
+    max_usd = 0.0
+    for g1, g2 in usd_matches:
+        raw_u = g1 or g2
+        if raw_u:
+            try:
+                max_usd = max(max_usd, float(raw_u.replace(",", "")))
+            except ValueError:
+                pass
     utr_matches = re.findall(r"\b(?:utr|rrn|txn(?:\s*id)?)\s*[:#\-]?\s*([A-Z0-9]{8,24})\b", text, re.IGNORECASE)
-    pretext_lure_hit = bool(
-        re.search(
-            r"\b(?:processing\s+fee|tax\s+fee|clearance\s+fee|handling\s+fee|penalty|customs\s+(?:fee|hold|duty)|diplomatic\s+gift|lucky\s+draw|jackpot|prepaid\s+task|part[-\s]?time|youtube\s+task|hotel[-\s]?(?:review|rating|task)|rating\s+work|ipo\s+vip|apk\b|fake\s+(?:gov\w*|portal|bank|loan|support|booking|charity|airline|refund|officer|inspector|police)|impersonat\w*|digital\s+arrest|sim\s*swap|biometric\w*|subsidy|police\s+clearance|trai|cbi|sebi|double\s+(?:return|reversal|profit)|morphed\s+video)\b|முடக்கப்பட்டது|துண்டிக்கப்படும்",
-            low_prose,
-        )
-    )
-    negative_fee_guard = bool(re.search(r"\bno\s+(?:extra\s+)?(?:fee|fees|charges?)\s+(?:requested|paid|asked|charged)\b", low_prose))
-    transfer_with_amount = bool(
-        amount_matches
-        and not negative_fee_guard
-        and re.search(r"\b(?:paid|to\s+pay|pay\s+(?:rs|inr|₹|fee|fine|penalty|deposit|tax|panna)|sent|transferred|to\s+transfer|deposited|deposit|took|collected|demanded|asked|compelled|forced|costing|invested|charged|potten|anupinen|kattinen|kattunen)\b|கட்டவும்", low_prose)
-        and (pretext_lure_hit or hard_theft_hit)
-    )
-    loss_verb_hit = (
-        False
-        if (is_advisory_notice and not hard_theft_hit) or benign_delay_context
-        else bool(hard_theft_hit or transfer_with_amount or (amount_matches and utr_matches))
-    )
 
-    flags: List[Dict[str, Any]] = []
-    score = 0.0
+    is_advisory_notice = _has_any_pattern(low, ADVISORY_AWARENESS_PATTERNS)
+    hard_theft_hit = _has_any_pattern(low_prose, [
+        r"\b(?:lost|losing|stole|stolen|debited|deducted|drained|draining|defrauded|swindled|duped|cheated|siphoned|robbed|scammed|scammer|vanished|absconded|unauthorised|unauthorized|extort\w*|blackmail\w*|sextort\w*)\b",
+        r"\b(?:return\s+varala|kaasu\s+pochu|pochu|pochudhu|emath\w*|katta\s+sonnanga|empty\s+aayiduch\w*|kaali\s+aayiduch\w*|block\s+pann\w*|cheat\s+pann\w*)\b",
+        r"\b(?:never\s+(?:shipped|delivered|received|refunded)|stopped\s+replying|blocked\s+me|no\s+reply|switched\s+off)\b",
+        r"\b(?:blocked\s+access|withdrawal\s+(?:blocked|locked|frozen)|locked\s+withdrawal|withdrawal\s+block\w*)\b",
+        r"போய்விட்டது|கழிந்தது|கழிக்கப்பட்டது|பறிபோனது|நஷ்டம்|ஏமாற்றி|ஏமாற்ற|ஏமாந்தேன்|திருடப்பட\w*|மோசடி|இழந்தேன்",
+    ])
 
-    # CMP_01: Financial loss / debit reported (up to 45 pts)
-    has_money_loss = bool(loss_verb_hit)
-    if has_money_loss:
-        pts = 45.0 if (max_amount >= 10000 or len(utr_matches) >= 2) else 35.0
-        score += pts
-        ev = []
-        if max_amount > 0:
-            ev.append(f"reported_amount=Rs {max_amount:,.0f}")
-        if utr_matches:
-            ev.append(f"utr_count={len(utr_matches)}")
-        if not ev:
-            ev.append("victim_loss_statement=True")
-        flags.append({
-            "rule_id": "CMP_01",
-            "category": "Complaint",
-            "label": "Financial loss or unauthorized debit reported by victim",
-            "weight": pts,
-            "finding_status": "confirmed",
-            "reason": "Victim report documents monetary loss or unauthorized transfer.",
-            "evidence": ev,
-            "officer_confirmed": None,
-        })
+    threat_or_coercion_hits = re.findall(
+        r"\b(?:digital\s+arrest|arrest\w*|warrant|fir\b|court\s+notice|custody|narcotics|drugs|seized|miratti|bayam|disconnect\w*|suspend\w*|deactivat\w*|blackmail\w*|extort\w*|threaten\w*|cbi|trai|ncb|enforcement\s+directorate|cyber\s+(?:crime|police|cell)|police\s+(?:clearance|officer|case)|freeze\s+(?:account|sim)|lock\s+aag\w*|cut\s+aag\w*)\b|கைது|மிரட்டி|வழக்கு|முடக்கப்பட்டது|துண்டிக்கப்படும்",
+        low_prose,
+    )
+    if re.search(r"\bvideo\s+call\b", low_prose) and re.search(r"\b(?:police|cbi|officer|crime|arrest|customs|parcel|trai|case|investigat\w*)\b", low_prose):
+        threat_or_coercion_hits.append("video_call_coercion")
 
-    # CMP_02: OTP / PIN / card / remote-access / APK compromise (25 pts; suppressed on negated awareness advisories)
+    deception_or_pretext_hits = re.findall(
+        r"\b(?:impersonat\w*|posed\s+as|pretend\w*|spoof\w*|deceived|tricked|lured|misled|promised|promising|nu\s+solli|fake\s+\w+|customs\s+(?:fee|hold|duty|clearance|bond|agent|release|parcel)|clearance\s+(?:fee|payment|charges?)|processing\s+fee|handling\s+fee|unlock\s+fee|tax\s+fee|registration\s+fee|penalty|diplomatic\s+gift|gold\s+gift|birthday\s+gift|matrimony|shaadi|prepaid\s+task|part[-\s]?time|youtube\s+task|hotel[-\s]?(?:review|rating|task)|rating\s+work|vendor\s+invoice|routing\b|double\s+(?:return|reversal|profit)|guaranteed\s+return\w*|ipo\s+vip|apk\b|sim\s*swap|biometric\w*|subsidy|morphed\s+video|sebi)\b|என\s*கூறி|போல்\s*நடித்து|அப்டேட்|பரிசு",
+        low_prose,
+    )
+    if re.search(r"\b(?:matrimony|bride|groom|shaadi|friend\s+request|uk\s+doctor|foreign\s+gift)\b", low_prose) and re.search(r"\b(?:gift|parcel|customs|fee|duty|charges?|clearance|transfer\w*|sent|paid|kattinen|anupinen)\b", low_prose):
+        deception_or_pretext_hits.append("matrimony_or_gift_pretext")
+
     otp_hits = (
         []
         if (is_advisory_notice and not hard_theft_hit)
@@ -1277,7 +1238,134 @@ def score_complaint_risk(
             low,
         )
     )
-    if otp_hits:
+
+    transfer_action_hit = bool(
+        re.search(
+            r"\b(?:paid|to\s+pay|pay\s+(?:rs|inr|₹|fee|fine|penalty|deposit|tax|panna)|sent|send|transferred|to\s+transfer|transfer\b|remitted|routed|routing|deposited|deposit\b|took|collected|demanded|asked|compelled|forced|squeezed|costing|invested|charged|converted|cleared|potten|anupinen|anuppa|kattinen|kattunen|kuduthen|koduthen|pannen|panen|vaangitanga)\b|கட்டவும்|கட்டினேன்|அனுப்பினேன்|செலுத்தி|வாங்கி",
+            low_prose,
+        )
+    )
+    negative_fee_guard = bool(re.search(r"\bno\s+(?:extra\s+)?(?:fee|fees|charges?)\s+(?:requested|paid|asked|charged)\b", low_prose))
+    benign_delay_or_routine_bill = bool(
+        re.search(
+            r"\b(?:delivery\s+delayed|delayed\s+by|portal\s+downtime|site\s+slow|tracking\s+status|branch\s+locator|certificate\s+application|utility\s+bill|electricity\s+utility\s+bill|broadband\s+(?:bill|invoice)|hospital\s+(?:diagnostic\s+)?(?:lab\s+)?bill|property\s+tax|tax\s+invoice|subscription\s+renewed|split\s+(?:dinner|lunch)\s+share|monthly\s+newspaper|settled\s+(?:normally|cleanly)|auto-?refunded|auto-?reversed|receipt\s+(?:pdf\s+)?downloaded|got\s+receipt|invoice\s+copy\s+saved|no\s+money\s+lost|no\s+charges?\s+paid)\b|கட்டணம்\s+ஏதுமில்லை|சரியாக\s+செலுத்தப்பட்டது",
+            low_prose,
+        )
+        and not hard_theft_hit
+        and not threat_or_coercion_hits
+        and not deception_or_pretext_hits
+        and not otp_hits
+    )
+
+    return {
+        "text": text,
+        "low": low,
+        "low_prose": low_prose,
+        "vpas": vpas,
+        "banks": banks,
+        "ifscs": ifscs,
+        "cryptos": cryptos,
+        "distinct_pay_ids": len(set(vpas)) + len(set(banks)) + len(set(cryptos)),
+        "has_amount": bool(inr_matches or usd_matches or utr_matches),
+        "max_inr": max_inr,
+        "max_usd": max_usd,
+        "utr_matches": utr_matches,
+        "is_advisory_notice": is_advisory_notice,
+        "benign_routine_or_delay": benign_delay_or_routine_bill,
+        "hard_theft_hit": hard_theft_hit,
+        "threat_or_coercion_hits": threat_or_coercion_hits,
+        "deception_or_pretext_hits": deception_or_pretext_hits,
+        "otp_hits": otp_hits,
+        "transfer_action_hit": transfer_action_hit and not negative_fee_guard,
+    }
+
+
+def score_complaint_risk(
+    narrative: str,
+    payment_intel: Optional[Dict[str, Any]] = None,
+    rules: Optional[Dict[str, Any]] = None,
+    use_llm: bool = False,
+) -> Dict[str, Any]:
+    """
+    Score victim-report risk independently of website capture availability using
+    structural amount + transfer + threat/deception signals and optional local Ollama semantics:
+    - Reported money sent/lost under threat, coercion, deception, or theft (CMP_01)
+    - OTP / PIN / CVV / credential or remote-access compromise (CMP_02)
+    - Suspect payment IDs / bank accounts / IFSC / crypto wallets in the report (CMP_03)
+    - Threat / coercion / impersonation / advance-fee deception context (CMP_04)
+    Normal bill payments and advisories with zero threat/deception stay 0% (Low).
+    """
+    cfg = rules or load_rules()
+    thresholds = cfg["thresholds"]
+    text = (narrative or "").strip()
+    if not text:
+        return {
+            "complaint_risk_pct": 0.0,
+            "complaint_risk_level": "Low",
+            "complaint_red_flags": [],
+            "complaint_score_breakdown": "0.0 / 100.0 = 0.0% (no complaint text)",
+            "ai_complaint_used": False,
+        }
+
+    sig = _extract_complaint_signals(text, payment_intel=payment_intel)
+    is_advisory = sig["is_advisory_notice"]
+    is_routine_bill = sig["benign_routine_or_delay"]
+    hard_theft = sig["hard_theft_hit"]
+    coercion_or_deception = list(dict.fromkeys([*sig["threat_or_coercion_hits"], *sig["deception_or_pretext_hits"]]))
+    has_rule_threat_or_deception = bool(coercion_or_deception)
+
+    llm_sem: Dict[str, Any] = {"ai_used": False, "money_sent_or_lost": False, "threat_coercion_or_deception": False, "benign_routine": False}
+    should_query_llm = bool(use_llm and not (is_advisory and not hard_theft) and not is_routine_bill)
+    if should_query_llm:
+        llm_sem = assess_complaint_semantics_with_ollama(text, VALID_21_CATEGORIES)
+        if llm_sem.get("benign_routine") and not (hard_theft or has_rule_threat_or_deception or sig["otp_hits"]):
+            is_routine_bill = True
+
+    suppress_routine = bool((is_advisory and not hard_theft) or (is_routine_bill and not hard_theft and not has_rule_threat_or_deception and not sig["otp_hits"]))
+
+    has_transfer_signal = bool(sig["transfer_action_hit"] or (sig["has_amount"] and sig["utr_matches"]) or llm_sem.get("money_sent_or_lost"))
+    has_threat_or_deception = bool(has_rule_threat_or_deception or llm_sem.get("threat_coercion_or_deception"))
+    has_money_loss = bool(
+        not suppress_routine
+        and (
+            hard_theft
+            or (sig["has_amount"] and sig["utr_matches"])
+            or ((sig["has_amount"] or sig["distinct_pay_ids"] > 0 or llm_sem.get("money_sent_or_lost")) and has_transfer_signal and has_threat_or_deception)
+        )
+    )
+
+    flags: List[Dict[str, Any]] = []
+    score = 0.0
+
+    # CMP_01: Financial loss / money transferred under threat, coercion, deception, or theft (up to 45 pts)
+    if has_money_loss:
+        high_value = bool(sig["max_inr"] >= 10000 or sig["max_usd"] >= 120 or len(sig["utr_matches"]) >= 2)
+        pts = 45.0 if (high_value or (sig["has_amount"] and has_threat_or_deception)) else 35.0
+        score += pts
+        ev: List[str] = []
+        if sig["max_inr"] > 0:
+            ev.append(f"reported_amount=Rs {sig['max_inr']:,.0f}")
+        elif sig["max_usd"] > 0:
+            ev.append(f"reported_amount_usd={sig['max_usd']:,.0f}")
+        if sig["utr_matches"]:
+            ev.append(f"utr_count={len(sig['utr_matches'])}")
+        if llm_sem.get("amount_or_transfer_quote"):
+            ev.append(f"llm_quote={llm_sem['amount_or_transfer_quote']}")
+        if not ev:
+            ev.append("victim_loss_statement=True")
+        flags.append({
+            "rule_id": "CMP_01",
+            "category": "Complaint",
+            "label": "Financial loss or transfer under threat/deception reported by victim",
+            "weight": pts,
+            "finding_status": "confirmed",
+            "reason": "Victim report documents monetary loss or transfer induced by threat, coercion, deception, or unauthorized debit.",
+            "evidence": ev,
+            "officer_confirmed": None,
+        })
+
+    # CMP_02: OTP / PIN / card / remote-access / APK compromise (25 pts)
+    if sig["otp_hits"]:
         pts = 25.0
         score += pts
         flags.append({
@@ -1287,21 +1375,20 @@ def score_complaint_risk(
             "weight": pts,
             "finding_status": "confirmed",
             "reason": "Complaint describes sensitive credential, OTP, card, APK, or remote-access exposure.",
-            "evidence": [f"keywords={','.join(dict.fromkeys(otp_hits))}"],
+            "evidence": [f"keywords={','.join(dict.fromkeys(sig['otp_hits']))}"],
             "officer_confirmed": None,
         })
 
     # CMP_03: Suspect payment IDs / accounts / crypto / UTR reported in complaint (up to 25 pts)
-    distinct_pay_ids = len(set(vpas)) + len(set(banks)) + len(set(cryptos))
-    if (distinct_pay_ids > 0 or ifscs or utr_matches) and not (is_advisory_notice and not hard_theft_hit) and not benign_delay_context:
-        pts = 25.0 if (distinct_pay_ids >= 2 or (distinct_pay_ids >= 1 and (ifscs or utr_matches))) else 15.0
+    if (sig["distinct_pay_ids"] > 0 or sig["ifscs"] or sig["utr_matches"]) and not suppress_routine and (has_money_loss or has_threat_or_deception or sig["otp_hits"] or hard_theft or not re.search(r"\b(?:split|dinner|lunch|newspaper|rent|roommate|friend|brother|sister|family|electricity|hospital|broadband|bill|invoice|receipt)\b", sig["low_prose"])):
+        pts = 25.0 if (sig["distinct_pay_ids"] >= 2 or (sig["distinct_pay_ids"] >= 1 and (sig["ifscs"] or sig["utr_matches"]))) else 15.0
         score += pts
         ev = (
-            [f"upi_vpa={v}" for v in vpas[:4]]
-            + [f"bank_account=ACC_{b}" for b in banks[:3]]
-            + [f"ifsc={c}" for c in ifscs[:3]]
-            + [f"crypto={c}" for c in cryptos[:3]]
-            + [f"utr={u}" for u in utr_matches[:3]]
+            [f"upi_vpa={v}" for v in sig["vpas"][:4]]
+            + [f"bank_account=ACC_{b}" for b in sig["banks"][:3]]
+            + [f"ifsc={c}" for c in sig["ifscs"][:3]]
+            + [f"crypto={c}" for c in sig["cryptos"][:3]]
+            + [f"utr={u}" for u in sig["utr_matches"][:3]]
         )
         flags.append({
             "rule_id": "CMP_03",
@@ -1314,22 +1401,21 @@ def score_complaint_risk(
             "officer_confirmed": None,
         })
 
-    # CMP_04: Coercion / impersonation / urgency / advance-fee lure in report (20 pts)
-    coercion_hits = re.findall(
-        r"\b(?:digital\s+arrest|suspension|suspended|expired|blocked|block\s+pann\w*|disconnect\w*|threaten\w*|extort\w*|blackmail\w*|impersonat\w*|customs\s+(?:parcel|hold|fee|duty)|handling\s+fee|penalty|cbi|trai|sebi|cyber\s+police|fake\s+(?:gov\w*|bank|portal|airline|refund|loan|officer|inspector|police)|if\s+unpaid|processing\s+fee|tax\s+fee|clearance\s+fee|police\s+clearance|diplomatic\s+gift|lucky\s+draw|jackpot|prepaid\s+task|part[-\s]?time|youtube\s+task|hotel[-\s]?(?:review|rating|task)|rating\s+work|vendor\s+invoice|sim\s+deactivat\w*|esim\s+kyc|biometric\w*|morphed\s+video|double\s+(?:return|reversal|profit))\b|முடக்கப்பட்டது|துண்டிக்கப்படும்",
-        low_prose,
-    )
-    if coercion_hits and (has_money_loss or distinct_pay_ids > 0 or otp_hits):
+    # CMP_04: Coercion / threat / deception / impersonation / advance-fee lure in report (20 pts)
+    if not suppress_routine and has_threat_or_deception and (has_money_loss or sig["distinct_pay_ids"] > 0 or sig["otp_hits"] or has_transfer_signal):
         pts = 20.0
         score += pts
+        markers = list(dict.fromkeys(coercion_or_deception[:5]))
+        if llm_sem.get("context_quote"):
+            markers.append(f"ollama:{llm_sem['context_quote'][:60]}")
         flags.append({
             "rule_id": "CMP_04",
             "category": "Complaint",
-            "label": "Coercion, urgency, advance-fee lure, or institutional impersonation described in report",
+            "label": "Threat, coercion, deception, or impersonation described in report",
             "weight": pts,
             "finding_status": "confirmed",
-            "reason": "Complaint narrative reflects pressure tactics, advance-fee lure, threat of suspension, or impersonation.",
-            "evidence": [f"markers={','.join(dict.fromkeys(coercion_hits[:5]))}"],
+            "reason": "Complaint narrative reflects pressure tactics, digital-arrest/authority coercion, advance-fee gift/pretext, or impersonation.",
+            "evidence": [f"markers={','.join(markers) or 'semantic_threat_or_deception'}"],
             "officer_confirmed": None,
         })
 
@@ -1340,6 +1426,9 @@ def score_complaint_risk(
         "complaint_risk_level": level,
         "complaint_red_flags": flags,
         "complaint_score_breakdown": f"{score:.1f} report points (capped 100.0) = {pct}% ({level})",
+        "ai_complaint_used": bool(llm_sem.get("ai_used")),
+        "ai_complaint_category": llm_sem.get("suggested_fraud_category"),
+        "ai_complaint_summary": llm_sem.get("summary") or "",
     }
 
 
@@ -1392,13 +1481,14 @@ def compute_overall_risk(
 
     if is_benign:
         overall_pct = 0.0
-        risk_level = "Low"
+        risk_level = _level_from_pct(overall_pct, thresholds)
         reasons.append("Whitelisted or benign correlation status forces Website/Payment risk to 0.0% (Low).")
     elif blacklist_only_match:
-        overall_pct = round(max(website_risk_pct, payment_risk_pct), 2)
-        risk_level = "Low"
+        low_cap = round(max(0.0, float(thresholds["low_max"]) - 0.01), 2)
+        overall_pct = min(round(max(website_risk_pct, payment_risk_pct), 2), low_cap)
+        risk_level = _level_from_pct(overall_pct, thresholds)
         reasons.append(
-            f"Threat-feed match ({blacklist_status}) alone cannot prove fraud without corroborating webpage, payment, or complaint-loss evidence; overall capped at Low."
+            f"Threat-feed match ({blacklist_status}) alone cannot prove fraud without corroborating webpage, payment, or complaint-loss evidence; overall capped at {risk_level} ({overall_pct}%)."
         )
     else:
         tech_pct = max(float(website_risk_pct or 0.0), float(payment_risk_pct or 0.0))
@@ -1413,34 +1503,32 @@ def compute_overall_risk(
                 if overall_pct < floor_pct:
                     overall_pct = floor_pct
                 reasons.append(
-                    f"Corroborated threat-feed match ({blacklist_status}) + money lost [CMP_01] + OTP/credential exposure [CMP_02] guarantees >= {floor_pct:.0f}% (High/Critical)."
+                    f"Corroborated threat-feed match ({blacklist_status}) + money lost [CMP_01] + OTP/credential exposure [CMP_02] guarantees >= {floor_pct:.0f}% ({_level_from_pct(floor_pct, thresholds)})."
                 )
             elif feed_confirmed and (has_strong_web_pay or has_complaint_evidence):
                 floor_pct = float(thresholds["medium_max"])  # 50.0 -> High
                 if overall_pct < floor_pct:
                     overall_pct = floor_pct
                 reasons.append(
-                    f"Confirmed Blacklisted feed match backed by strong corroborating fraud evidence establishes >= {floor_pct:.0f}% (High)."
+                    f"Confirmed Blacklisted feed match backed by strong corroborating fraud evidence establishes >= {floor_pct:.0f}% ({_level_from_pct(floor_pct, thresholds)})."
                 )
             else:
                 floor_pct = float(thresholds["low_max"])  # 25.0 -> Medium
                 if overall_pct < floor_pct:
                     overall_pct = floor_pct
                 reasons.append(
-                    f"Corroborated threat-feed match ({blacklist_status}) ensures >= {floor_pct:.0f}% (Medium+)."
+                    f"Corroborated threat-feed match ({blacklist_status}) ensures >= {floor_pct:.0f}% ({_level_from_pct(floor_pct, thresholds)}+)."
                 )
 
-        if is_established_clean and overall_pct < thresholds["low_max"] and not feed_corroborated:
-            risk_level = "Low"
-        else:
-            risk_level = _level_from_pct(overall_pct, thresholds)
-
-        if feed_confirmed and elems.get("login_form") and risk_level == "Low":
-            risk_level = "High"
+        if feed_confirmed and elems.get("login_form") and overall_pct < float(thresholds["medium_max"]):
             overall_pct = max(overall_pct, float(thresholds["medium_max"]))
-            reasons.append("Confirmed Blacklisted feed match + login form elevated risk to High.")
+            reasons.append("Confirmed Blacklisted feed match + login form elevated score to High threshold.")
+
+        overall_pct = round(min(100.0, float(overall_pct)), 2)
+        risk_level = _level_from_pct(overall_pct, thresholds)
 
     overall_pct = round(min(100.0, float(overall_pct)), 2)
+    risk_level = _level_from_pct(overall_pct, thresholds)
     overall_formula = (
         f"Overall {risk_level} ({overall_pct}%): " + " ".join(reasons)
     )
@@ -1554,6 +1642,7 @@ def evaluate_dual_risk_in_memory(
         narrative=narrative,
         payment_intel=None,
         rules=cfg,
+        use_llm=use_llm,
     )
 
     website_risk_pct = web_res["website_risk_pct"]
@@ -1614,13 +1703,16 @@ def evaluate_dual_risk_in_memory(
     escalation_applied = False
     escalation_reason = None
     if has_fake_govt_identity and has_apk_distribution and not blacklist_only_match and risk_level in ("Low", "Medium"):
-        risk_level = "High"
+        overall_eval["overall_pct"] = round(max(overall_eval["overall_pct"], float(thresholds["medium_max"])), 2)
+        risk_level = _level_from_pct(overall_eval["overall_pct"], thresholds)
         escalation_applied = True
         escalation_reason = (
             f"Compound severity escalation: confirmed fake government/institutional identity [CNT_01] "
             f"combined with APK/executable distribution signal raises overall risk from {base_risk_level} "
-            f"(Website {website_risk_pct}% | Payment {payment_risk_pct}%) to High."
+            f"(Website {website_risk_pct}% | Payment {payment_risk_pct}%) to {risk_level} ({overall_eval['overall_pct']}%)."
         )
+        overall_eval["overall_reasons"].append(escalation_reason)
+        overall_eval["overall_formula"] = f"Overall {risk_level} ({overall_eval['overall_pct']}%): " + " ".join(overall_eval["overall_reasons"])
 
     score_explanation = {
         "website_formula": f"{web_res['confirmed_weight']:.1f} confirmed weight / {web_res['applicable_weight']:.1f} applicable weight = {website_risk_pct}%",

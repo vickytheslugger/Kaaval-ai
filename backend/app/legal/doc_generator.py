@@ -135,8 +135,10 @@ def _extract_complaint_financial_details(record: dict) -> Dict[str, Any]:
     amounts: List[str] = []
     if record.get("reported_amount_lost"):
         amounts.append(str(record["reported_amount_lost"]).strip())
-    for cur_sym, amt in re.findall(r"\b(rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", narrative, re.IGNORECASE):
+    for cur_sym, amt in re.findall(r"(?:^|[^\w])(rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", narrative, re.IGNORECASE):
         amounts.append(f"{cur_sym.strip()} {amt}".strip())
+    for amt, cur_sym in re.findall(r"\b([\d,]+(?:\.\d{1,2})?)\s*(usd|usdt)\b", narrative, re.IGNORECASE):
+        amounts.append(f"{amt} {cur_sym.upper()}")
     # Deduplicate case-insensitively while preserving order
     seen_a = set()
     uniq_amounts = []
@@ -149,22 +151,25 @@ def _extract_complaint_financial_details(record: dict) -> Dict[str, Any]:
     pay_ids = (record.get("payment_intel") or {}).get("identifiers") or {}
     if not pay_ids and narrative:
         try:
-            from backend.app.scoring.payment_intel import _extract_bank_accounts, _extract_vpas_from_text
+            from backend.app.scoring.payment_intel import _extract_bank_accounts, _extract_crypto_addresses, _extract_vpas_from_text
             n_vpas, _ = _extract_vpas_from_text(narrative)
             n_banks, n_ifscs, _ = _extract_bank_accounts(narrative)
+            n_cryptos, _ = _extract_crypto_addresses(narrative)
         except Exception:
-            n_vpas, n_banks, n_ifscs = [], [], []
+            n_vpas, n_banks, n_ifscs, n_cryptos = [], [], [], []
     else:
-        n_vpas, n_banks, n_ifscs = [], [], []
+        n_vpas, n_banks, n_ifscs, n_cryptos = [], [], [], []
 
     upis = list(dict.fromkeys([*(record.get("linked_upi_ids") or []), *(pay_ids.get("upi_vpas") or []), *n_vpas]))
     banks = list(dict.fromkeys([*(record.get("linked_bank_accounts") or []), *(pay_ids.get("bank_accounts") or []), *n_banks]))
     ifscs = list(dict.fromkeys([*(record.get("linked_ifsc_codes") or []), *(pay_ids.get("ifsc_codes") or []), *n_ifscs]))
+    cryptos = list(dict.fromkeys([*(record.get("linked_crypto_wallets") or []), *(pay_ids.get("crypto_addresses") or []), *n_cryptos]))
     return {
         "amount_lost_text": ", ".join(uniq_amounts) if uniq_amounts else "Not specified in complaint",
         "upi_ids": upis,
         "bank_accounts": banks,
         "ifsc_codes": ifscs,
+        "crypto_wallets": cryptos,
     }
 
 
@@ -413,7 +418,7 @@ def generate_section_79_notice_bundle(record: dict) -> Dict[str, Any]:
                 f"• HTTP Status / Capture Outcome: {capture_outcome_str}",
                 f"• Hosting IP / ASN / Provider: {record.get('hosting_ip') or 'Unknown'} / {record.get('asn') or record.get('hosting_provider') or 'Unknown'}",
                 f"• Domain Registrar: {record.get('registrar') or 'Unknown'}",
-                f"• Overall Risk Assessment: {record.get('risk_level') or 'N/A'} (Website Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}% | Complaint Risk: {record.get('complaint_risk_pct', 0)}%)",
+                f"• Overall Risk Assessment: {record.get('risk_level') or 'N/A'}" + (f" ({record.get('overall_risk_pct')}%)" if record.get("overall_risk_pct") is not None else "") + f" — Website Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}% | Complaint Risk: {record.get('complaint_risk_pct', 0)}%",
                 *([f"• Risk Basis: {overall_reason}"] if overall_reason else []),
                 f"• Complaint-Reported Amount Lost: {fin['amount_lost_text']}",
                 f"• Complaint-Reported UPI ID(s): {', '.join(fin['upi_ids']) if fin['upi_ids'] else 'None recorded'}",

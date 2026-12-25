@@ -126,7 +126,7 @@ export function CaseDetailPanel({
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <span className={`badge ${detail.risk_level}`} style={{ fontSize: 12, padding: "4px 10px" }}>
-            {detail.risk_level} Risk (Web {detail.website_risk_pct}% | Pay {detail.payment_risk_pct}% | Complaint {detail.complaint_risk_pct ?? 0}%)
+            {detail.risk_level} Risk ({detail.overall_risk_pct ?? Math.max(detail.website_risk_pct || 0, detail.payment_risk_pct || 0, detail.complaint_risk_pct || 0)}% | Web {detail.website_risk_pct}% | Pay {detail.payment_risk_pct}% | Complaint {detail.complaint_risk_pct ?? 0}%)
           </span>
           <span className={`badge ${detail.complaint_risk_level || "Low"}`}>
             Complaint Risk: {detail.complaint_risk_level || "Low"} ({detail.complaint_risk_pct ?? 0}%)

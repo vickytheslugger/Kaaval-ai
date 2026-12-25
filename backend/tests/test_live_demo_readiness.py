@@ -1358,6 +1358,305 @@ class TestLiveDemoReadiness(unittest.TestCase):
         self.assertEqual(feed_only_login["risk_level"], "Low")
         self.assertTrue(feed_only_login["blacklist_only_match"])
 
+    def test_approve_takedown_and_generate_legal_use_identical_notice_data(self) -> None:
+        import tempfile
+        from unittest.mock import MagicMock
+        from docx import Document
+        from backend.app.auth import ROLE_PERMISSIONS, issue_access_token
+        from backend.app.legal import doc_generator
+        from backend.app.security import rate_limiter
+
+        rate_limiter.reset()
+        nodal_token = issue_access_token({
+            "username": "nodal",
+            "role": "nodal_officer",
+            "officer_id": "TNCCW-NODAL-TEST",
+            "display_name": "Test Nodal Officer",
+            "permissions": ROLE_PERMISSIONS["nodal_officer"],
+        })
+        client = TestClient(app)
+
+        assessment_uuid = "11111111-2222-3333-4444-555555555555"
+        complaint_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        base_row = {
+            "id": assessment_uuid,
+            "complaint_uuid": complaint_uuid,
+            "ncrp_complaint_id": "NCRP-APPROVE-NOTICE-01",
+            "raw_narrative": "Fake challan portal took Rs 48,500 after OTP to echallan99@ybl and A/C 441122334455 IFSC HDFC0001234.",
+            "indicator_type": "domain",
+            "domain": "challan-notice-test.invalid",
+            "original_url": "https://challan-notice-test.invalid",
+            "final_url": None,
+            "http_status": None,
+            "capture_failure_reason": "DNS resolution failure",
+            "domain_intel": {"ip": "Unknown"},
+            "evidence_source": "sandboxed_playwright_zone_b",
+            "complaint_reference": "NCRP-APPROVE-NOTICE-01",
+            "payment_findings": {},
+            "manifest": {},
+            "manifest_sha256": "abc123",
+            "screenshot_sha256": None,
+            "html_sha256": None,
+            "prev_record_hash": "0" * 64,
+            "record_hash": "f" * 64,
+            "captured_at": "2026-12-25T08:00:00Z",
+            "website_risk_pct": 12.0,
+            "payment_risk_pct": 0.0,
+            "risk_level": "Critical",
+            "ai_website_type": "Fake government website",
+            "ai_fraud_type": "Phishing website",
+            "ai_confidence": 0.91,
+            "officer_verification_status": "Confirmed",
+            "officer_final_category": "Phishing website",
+            "verified_by": "TNCCW-ANALYST",
+            "verified_at": "2026-12-25T08:05:00Z",
+            "nodal_approval_status": "Approved",
+            "nodal_approved_by": "TNCCW-NODAL-TEST",
+            "nodal_approved_at": "2026-12-25T08:06:00Z",
+            "nodal_remarks": "Approved notice check",
+            "payment_modes": ["UPI", "IMPS/NEFT/RTGS"],
+            "payment_gateway": "Not Identified",
+            "evidence_id": "22222222-3333-4444-5555-666666666666",
+            "agent_trace": [
+                {
+                    "step": 4,
+                    "agent": "LegalDraftingAgent",
+                    "details": {
+                        "overall_pct": 85.0,
+                        "complaint_risk_pct": 85.0,
+                        "complaint_risk_level": "Critical",
+                        "complaint_red_flags": [
+                            {"rule_id": "CMP_01", "label": "Financial loss", "officer_confirmed": None, "evidence": ["reported_amount=Rs 48,500"]}
+                        ],
+                        "score_explanation": {"overall_pct": 85.0, "overall_formula": "Overall Critical (85.0%)"},
+                    },
+                }
+            ],
+            "website_red_flags": [],
+            "payment_red_flags": [],
+            "evidence_attachments": [],
+        }
+        linked_inds = [
+            {"indicator_type": "upi_id", "normalized_value": "echallan99@ybl"},
+            {"indicator_type": "bank_acc", "normalized_value": "441122334455"},
+            {"indicator_type": "ifsc", "normalized_value": "HDFC0001234"},
+        ]
+
+        cur_mock = MagicMock()
+
+        def _fake_fetchone():
+            return dict(base_row)
+
+        def _fake_fetchall():
+            return [dict(x) for x in linked_inds]
+
+        cur_mock.fetchone.side_effect = _fake_fetchone
+        cur_mock.fetchall.side_effect = _fake_fetchall
+        conn_mock = MagicMock()
+        conn_mock.cursor.return_value.__enter__.return_value = cur_mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(doc_generator, "LEGAL_OUTPUT_DIR", Path(tmpdir)), patch(
+                "backend.app.security.get_redis_client", return_value=None
+            ), patch("backend.app.main.get_db_conn", return_value=conn_mock):
+                r_app = client.post(
+                    f"/api/assessments/{assessment_uuid}/approve-takedown",
+                    headers={"Authorization": f"Bearer {nodal_token}"},
+                    json={"decision": "Approved", "remarks": "Approved notice check"},
+                )
+                self.assertEqual(r_app.status_code, 200, msg=r_app.text)
+                app_docx = Path(r_app.json()["section_79_3b_notice"])
+                app_txt = "\n".join(p.text for p in Document(str(app_docx)).paragraphs)
+
+                r_gen = client.post(
+                    f"/api/assessments/{assessment_uuid}/generate-legal",
+                    headers={"Authorization": f"Bearer {nodal_token}"},
+                )
+                self.assertEqual(r_gen.status_code, 200, msg=r_gen.text)
+                gen_docx = Path(r_gen.json()["generated_documents"]["section_79_3b_notice"])
+                gen_txt = "\n".join(p.text for p in Document(str(gen_docx)).paragraphs)
+
+        for label, txt in (("approve-takedown", app_txt), ("generate-legal", gen_txt)):
+            self.assertNotIn("Not specified in complaint", txt, msg=f"{label} omitted complaint amount")
+            self.assertNotIn("Complaint Risk: 0%", txt, msg=f"{label} showed 0% Complaint Risk")
+            self.assertIn("48,500", txt, msg=f"{label} missing amount lost")
+            self.assertIn("echallan99@ybl", txt, msg=f"{label} missing UPI")
+            self.assertIn("441122334455", txt, msg=f"{label} missing bank account")
+            self.assertIn("Complaint Risk: 85.0%", txt, msg=f"{label} missing exact Complaint Risk 85.0%")
+            self.assertIn("Critical (85.0%)", txt, msg=f"{label} missing Critical (85.0%)")
+
+    def test_structural_transfer_threat_deception_ollama_and_normal_bills(self) -> None:
+        from backend.app.agents.local_ai import assess_complaint_semantics_with_ollama
+        from backend.app.scoring.risk_engine import load_rules, score_complaint_risk
+
+        rules = load_rules()
+        # Rules fallback (Ollama OFF): Tanglish digital arrest + matrimony gift scam score >= 50% (High+)
+        tanglish_arrest = score_complaint_risk(
+            "Nanba CBI officer nu WhatsApp video call panni digital arrest panrom case settle panna Rs 85,000 anupinen.",
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertGreaterEqual(tanglish_arrest["complaint_risk_pct"], 50.0, msg=tanglish_arrest)
+        self.assertIn(tanglish_arrest["complaint_risk_level"], ("High", "Critical"))
+
+        matrimony_gift = score_complaint_risk(
+            "Met a groom on matrimony profile who claimed he shipped an expensive gold gift parcel from UK; customs clearance agent asked Rs 42,000 fee which I transferred, then both stopped replying.",
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertGreaterEqual(matrimony_gift["complaint_risk_pct"], 50.0, msg=matrimony_gift)
+        self.assertIn(matrimony_gift["complaint_risk_level"], ("High", "Critical"))
+
+        # Normal bill payments must stay Low (0%) under both Ollama OFF and Ollama ON
+        normal_bills = [
+            "Paid Rs 1,850 electricity utility bill on official TNEB portal and downloaded receipt.",
+            "Cleared hospital diagnostic lab bill of Rs 3,400 via verified counter POS receipt.",
+            "Paid Rs 999 monthly broadband invoice cleanly through bank netbanking and got confirmation.",
+            "Transferred Rs 1,500 monthly rent share to roommate@oksbi cleanly with confirmation.",
+        ]
+        for bill in normal_bills:
+            cr_off = score_complaint_risk(bill, rules=rules, use_llm=False)
+            self.assertEqual(cr_off["complaint_risk_level"], "Low", msg=f"FP on normal bill: {bill} -> {cr_off}")
+            self.assertEqual(cr_off["complaint_risk_pct"], 0.0, msg=f"Non-zero score on normal bill: {bill} -> {cr_off}")
+
+        # Local Ollama grounded semantic path (use_llm=True) + hallucination rejection guard
+        colloquial_text = "Unfamiliar caller via matrimony persuaded my father to send Rs 55,000 for urgent diplomatic bag release and then vanished."
+        mocked_grounded = {
+            "money_sent_or_lost": True,
+            "amount_or_transfer_quote": "send Rs 55,000",
+            "threat_coercion_or_deception": True,
+            "context_quote": "urgent diplomatic bag release and then vanished",
+            "benign_routine_transaction_or_advisory": False,
+            "suggested_fraud_category": "Fake matrimony/dating scam website",
+            "confidence": 0.9,
+            "summary": "Victim transferred Rs 55,000 under matrimony parcel deception.",
+        }
+        with patch("backend.app.agents.local_ai._post_ollama_chat_with_retry", return_value=mocked_grounded):
+            cr_on = score_complaint_risk(colloquial_text, rules=rules, use_llm=True)
+            self.assertTrue(cr_on["ai_complaint_used"])
+            self.assertGreaterEqual(cr_on["complaint_risk_pct"], 50.0)
+
+        # Ungrounded hallucinated quotes from Ollama must be dropped
+        hallucinated = {
+            "money_sent_or_lost": True,
+            "amount_or_transfer_quote": "stolen Rs 9,99,999 bitcoins",
+            "threat_coercion_or_deception": True,
+            "context_quote": "kidnapped by hackers",
+            "benign_routine_transaction_or_advisory": False,
+            "suggested_fraud_category": "Other cyber-fraud website",
+            "confidence": 0.9,
+            "summary": "Invented",
+        }
+        with patch("backend.app.agents.local_ai._post_ollama_chat_with_retry", return_value=hallucinated):
+            sem = assess_complaint_semantics_with_ollama("Checked weather update on portal today.")
+            self.assertFalse(sem["money_sent_or_lost"])
+            self.assertFalse(sem["threat_coercion_or_deception"])
+
+    def test_risk_level_names_match_thresholds_everywhere(self) -> None:
+        from backend.app.scoring.risk_engine import _level_from_pct, compute_overall_risk, evaluate_dual_risk_in_memory, load_rules
+
+        cfg = load_rules()
+        thr = cfg["thresholds"]
+        # Canonical boundaries: <25 Low, 25-49.99 Medium, 50-74.99 High, >=75 Critical
+        for pct, expected in (
+            (0.0, "Low"),
+            (24.99, "Low"),
+            (25.0, "Medium"),
+            (49.99, "Medium"),
+            (50.0, "High"),
+            (74.99, "High"),
+            (75.0, "Critical"),
+            (100.0, "Critical"),
+        ):
+            self.assertEqual(_level_from_pct(pct, thr), expected)
+
+        # Feed-only cap must keep BOTH risk_level='Low' AND overall_pct < 25.0
+        bl_cap = compute_overall_risk(
+            website_risk_pct=30.0,
+            payment_risk_pct=0.0,
+            complaint_risk_pct=0.0,
+            blacklist_status="Reported",
+            web_confirmed_flags=[{"rule_id": "COR_01", "weight": 30.0}],
+            pay_confirmed_flags=[],
+            complaint_red_flags=[],
+            is_benign=False,
+            is_established_clean=False,
+            is_lookalike=False,
+            elems={},
+            thresholds=thr,
+        )
+        self.assertEqual(bl_cap["risk_level"], "Low")
+        self.assertLess(bl_cap["overall_pct"], float(thr["low_max"]))
+
+        # Fake gov + APK compound escalation must elevate BOTH risk_level ('High') AND overall_pct (>= 50.0)
+        res = evaluate_dual_risk_in_memory(
+            domain="gov-apk-escalation.ddns.net",
+            narrative="Checked official website notice link.",
+            correlation_status="New",
+            blacklist_status="Not Found",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "original_url": "https://gov-apk-escalation.ddns.net",
+                "final_url": "https://gov-apk-escalation.ddns.net/",
+                "page_title": "National Informatics Centre Parivahan",
+                "visible_text": "National Informatics Centre e-Challan. Download APK now.",
+                "detected_elements": {"login_form": False, "payment_page": False, "suspicious_claims": True},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": None},
+            },
+            rules=cfg,
+            use_llm=False,
+        )
+        ov_pct = res["score_explanation"]["overall_pct"]
+        self.assertEqual(res["risk_level"], _level_from_pct(ov_pct, thr))
+        self.assertEqual(res["risk_level"], "High")
+        self.assertGreaterEqual(ov_pct, float(thr["medium_max"]))
+
+    def test_zero_indicator_complaint_still_scored_and_queued_without_inflating_ioc_count(self) -> None:
+        from unittest.mock import MagicMock
+        from backend.app import main as main_mod
+
+        cur_mock = MagicMock()
+        comp_row = {
+            "complaint_id": "comp-z-1",
+            "ncrp_complaint_id": "TN-ZERO-IOC-01",
+            "raw_narrative": "Met a doctor on matrimony site who sent gold gift parcel; customs asked Rs 46,000 fee which I transferred, then stopped replying.",
+        }
+        cur_mock.fetchall.side_effect = [
+            [],         # domains
+            [],         # existing_assessments
+            [],         # non_web_rows
+            [comp_row], # narrative_only_rows
+        ]
+        cur_mock.fetchone.return_value = {"id": "ind-z-1"}
+        conn_mock = MagicMock()
+        conn_mock.cursor.return_value.__enter__.return_value = cur_mock
+
+        fake_nw_res = {
+            "assessment_id": "ass-z-1",
+            "domain": "TN-ZERO-IOC-01",
+            "risk_level": "High",
+            "website_risk_pct": 0.0,
+            "payment_risk_pct": 0.0,
+            "complaint_risk_pct": 65.0,
+            "non_website_case": True,
+        }
+        with patch("backend.app.main.get_db_conn", return_value=conn_mock), patch(
+            "backend.app.main.run_complaint_only_investigation", return_value=fake_nw_res
+        ) as run_nw, patch("backend.app.main.analyze_transaction_graph"):
+            res = main_mod._execute_agentic_pipeline(
+                force_rescan=False,
+                complaint_ids=["TN-ZERO-IOC-01"],
+                use_llm=False,
+            )
+
+        self.assertEqual(res["domains_evaluated"], 1)
+        run_nw.assert_called_once()
+        self.assertEqual(run_nw.call_args.kwargs["indicator_type"], "complaint_report")
+        sql_list_complaints = Path("backend/app/main.py").read_text(encoding="utf-8")
+        self.assertIn("i.indicator_type != 'complaint_report'", sql_list_complaints)
+
 
 if __name__ == "__main__":
     unittest.main()
