@@ -23,10 +23,14 @@ from backend.app.scoring.payment_intel import extract_payment_intelligence
 from backend.app.scoring.risk_engine import (
     classify_fraud_type_with_metadata,
     compute_correlation_signals,
+    compute_overall_risk,
     evaluate_dual_risk,
     evaluate_dual_risk_in_memory,
     extract_narrative_fraud_context,
     is_trusted_official_domain,
+    load_rules,
+    score_complaint_risk,
+    score_payment_risk,
 )
 
 logger = logging.getLogger("kaaval.workflow")
@@ -1531,3 +1535,226 @@ def run_agentic_investigation(
         if run_id is not None:
             with _PROGRESS_LOCK:
                 _PROGRESS_CALLBACKS.pop(run_id, None)
+
+
+def run_complaint_only_investigation(
+    conn,
+    *,
+    indicator_id: str,
+    complaint_id: str,
+    ncrp_complaint_id: str,
+    indicator_type: str,
+    target_value: str,
+    narrative: str,
+    correlation_status: str,
+    blacklist_status: str = "Not Found",
+    use_llm: bool = False,
+    progress_callback: Optional[Callable[[str, str, str, Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Score and queue complaints that contain only phone, UPI, Telegram/social, bank, or crypto indicators."""
+    if progress_callback:
+        progress_callback(
+            "sandbox_capture",
+            "skipped",
+            f"No scannable website in complaint; scoring {indicator_type} indicator ({target_value}) from complaint report.",
+            {"non_website_case": True, "indicator_type": indicator_type},
+        )
+        progress_callback(
+            "conditional_checks",
+            "skipped",
+            "No web domain branches needed for non-website complaint.",
+            {"non_website_case": True},
+        )
+        progress_callback(
+            "risk_and_evidence",
+            "running",
+            f"Scoring complaint & payment risk for {ncrp_complaint_id} ({target_value})...",
+            {"non_website_case": True},
+        )
+
+    cfg = load_rules()
+    thresholds = cfg["thresholds"]
+    complaint_res = score_complaint_risk(narrative=narrative, payment_intel=None, rules=cfg)
+    corr_sig = compute_correlation_signals(conn, indicator_id, {})
+    pay_res = score_payment_risk(
+        domain="",
+        narrative=narrative,
+        zone_b={"site_online": False, "detected_elements": {}, "decoded_qr_payloads": []},
+        is_benign=(correlation_status == "Whitelisted or Benign"),
+        is_established_clean=False,
+        is_lookalike=False,
+        blacklist_status=blacklist_status,
+        corr_sig=corr_sig,
+        rules=cfg,
+    )
+    overall_eval = compute_overall_risk(
+        website_risk_pct=0.0,
+        payment_risk_pct=pay_res["payment_risk_pct"],
+        complaint_risk_pct=complaint_res["complaint_risk_pct"],
+        blacklist_status=blacklist_status,
+        web_confirmed_flags=[],
+        pay_confirmed_flags=pay_res["confirmed_flags"],
+        complaint_red_flags=complaint_res["complaint_red_flags"],
+        is_benign=(correlation_status == "Whitelisted or Benign"),
+        is_established_clean=False,
+        is_lookalike=False,
+        elems={},
+        thresholds=thresholds,
+    )
+    risk_level = overall_eval["risk_level"]
+    fraud_context = extract_narrative_fraud_context(narrative)
+    fraud_type = fraud_context if fraud_context != "None detected" else "Other cyber-fraud incident"
+    ai_website_type = f"No Website ({indicator_type}) — Non-Web Complaint"
+    confidence = 0.85 if complaint_res["complaint_red_flags"] else 0.55
+    action_rec = (
+        "Monitor"
+        if risk_level == "Low" and not complaint_res["complaint_red_flags"]
+        else ("Notice" if risk_level in ("High", "Critical") and not overall_eval["blacklist_only_match"] else "Verify")
+    )
+
+    score_explanation = {
+        "website_formula": "0.0% (no website/domain in complaint)",
+        "payment_formula": f"{pay_res['confirmed_weight']:.1f} confirmed weight / {pay_res['applicable_weight']:.1f} applicable weight = {pay_res['payment_risk_pct']}%",
+        "complaint_formula": complaint_res["complaint_score_breakdown"],
+        "overall_pct": overall_eval["overall_pct"],
+        "overall_formula": overall_eval["overall_formula"],
+        "overall_reasons": overall_eval["overall_reasons"],
+        "feed_corroborated": overall_eval["feed_corroborated"],
+        "base_risk_level": risk_level,
+        "final_risk_level": risk_level,
+        "escalation_applied": False,
+        "escalation_reason": None,
+        "triggered_website_rules": [],
+        "triggered_payment_rules": [
+            {"rule_id": f["rule_id"], "label": f["label"], "weight": f["weight"], "status": f["finding_status"]}
+            for f in pay_res["flags"]
+        ],
+    }
+
+    dlog = _append_decision(
+        [],
+        edge="-> ComplaintOnlyTriage",
+        from_node="TriageAgent",
+        to_node="LegalDraftingAgent",
+        condition="no_website_indicator_in_complaint",
+        reason=(
+            f"No web domain in complaint; evaluated {indicator_type} '{target_value}' using complaint & payment risk "
+            f"(Complaint {complaint_res['complaint_risk_pct']}%, Payment {pay_res['payment_risk_pct']}% -> Overall {risk_level})."
+        ),
+        triggered=True,
+    )
+    pay_intel = pay_res["payment_intel"]
+    trace = [
+        {
+            "step": 1,
+            "agent": "TriageAgent",
+            "status": "completed",
+            "timestamp": _now_iso(),
+            "decision": f"Non-web complaint triaged on {indicator_type}='{target_value}'; fraud context='{fraud_type}'.",
+            "details": {"non_website_case": True, "indicator_type": indicator_type},
+            "sub_actions": [],
+        },
+        {
+            "step": 4,
+            "agent": "LegalDraftingAgent",
+            "status": "completed",
+            "timestamp": _now_iso(),
+            "decision": (
+                f"Computed Overall Risk={risk_level} (Complaint {complaint_res['complaint_risk_pct']}% | "
+                f"Payment {pay_res['payment_risk_pct']}%), Category='{fraud_type}', Action='{action_rec}'."
+            ),
+            "details": {
+                "non_website_case": True,
+                "indicator_type": indicator_type,
+                "risk_level": risk_level,
+                "website_risk_pct": 0.0,
+                "payment_risk_pct": pay_res["payment_risk_pct"],
+                "complaint_risk_pct": complaint_res["complaint_risk_pct"],
+                "complaint_risk_level": complaint_res["complaint_risk_level"],
+                "complaint_red_flags": complaint_res["complaint_red_flags"],
+                "score_explanation": score_explanation,
+                "payment_labeled_indicators": pay_intel.get("labeled_indicators") or [],
+                "payment_indicators_by_source": pay_intel.get("indicators_by_source") or {},
+                "action_recommended": action_rec,
+                "ai_fraud_type": fraud_type,
+                "ai_confidence": confidence,
+                "decision_log": dlog,
+            },
+            "sub_actions": [],
+        },
+    ]
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO risk_assessments (
+                indicator_id, evidence_id, payment_modes, payment_gateway, gateway_domain,
+                beneficiary_visible, anonymous_payment, suspicious_payment,
+                illegal_gateway_indicator, payment_red_flags, payment_risk_pct,
+                website_red_flags, applicable_criteria_count, weighted_risk_score,
+                website_risk_pct, risk_level, ai_website_type, ai_fraud_type,
+                ai_confidence, agent_trace, action_recommended
+            )
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            RETURNING id
+            """,
+            (
+                indicator_id,
+                None,
+                pay_intel["modes"],
+                pay_intel["gateway"],
+                pay_intel["gateway_domain"],
+                bool(pay_intel["beneficiary_visible"]),
+                bool(pay_intel["has_crypto"] or pay_intel["gift_card"]),
+                bool(pay_res["suspicious_payment"]),
+                pay_res["illegal_gateway_indicator"],
+                json.dumps(pay_res["flags"]),
+                pay_res["payment_risk_pct"],
+                json.dumps([]),
+                pay_res["applicable_rules_count"],
+                0.0,
+                0.0,
+                risk_level,
+                ai_website_type,
+                fraud_type,
+                confidence,
+                json.dumps(trace),
+                action_rec,
+            ),
+        )
+        assessment_id = str(cur.fetchone()["id"])
+        trace[-1]["details"]["assessment_id"] = assessment_id
+        cur.execute("UPDATE risk_assessments SET agent_trace = %s WHERE id = %s", (json.dumps(trace), assessment_id))
+
+    if progress_callback:
+        progress_callback(
+            "risk_and_evidence",
+            "completed",
+            f"Completed {risk_level} Risk (Complaint {complaint_res['complaint_risk_pct']}% | Pay {pay_res['payment_risk_pct']}%) for non-web complaint {ncrp_complaint_id}.",
+            {"assessment_id": assessment_id, "non_website_case": True},
+        )
+
+    return {
+        "assessment_id": assessment_id,
+        "domain": target_value,
+        "indicator_type": indicator_type,
+        "non_website_case": True,
+        "ncrp_complaint_id": ncrp_complaint_id,
+        "site_online": False,
+        "capture_failure_reason": "No website/domain in complaint",
+        "website_risk_pct": 0.0,
+        "payment_risk_pct": pay_res["payment_risk_pct"],
+        "complaint_risk_pct": complaint_res["complaint_risk_pct"],
+        "complaint_risk_level": complaint_res["complaint_risk_level"],
+        "complaint_red_flags": complaint_res["complaint_red_flags"],
+        "score_explanation": score_explanation,
+        "risk_level": risk_level,
+        "ai_website_type": ai_website_type,
+        "ai_fraud_type": fraud_type,
+        "ai_confidence": confidence,
+        "action_recommended": action_rec,
+        "agent_trace": trace,
+        "decision_log": dlog,
+        "warnings": [],
+        "cache_hit": False,
+    }

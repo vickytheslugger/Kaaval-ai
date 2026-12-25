@@ -64,26 +64,131 @@ JUSTIFICATION_TEMPLATES: Dict[str, str] = {
 }
 
 
-def select_justification_template(category: Optional[str]) -> Tuple[str, str]:
-    """Select an appropriate statutory justification template key and text for a human-verified category."""
+UNVERIFIED_CAPTURE_TEMPLATES: Dict[str, str] = {
+    "phishing": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Based strictly on complaint-reported statements and offline case review, the incident involves "
+        "suspected credential, KYC, OTP, or banking-token deception under Section 66C/66D of the IT Act, 2000 and Section 318/319 BNS, 2023."
+    ),
+    "investment": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Based strictly on complaint-reported statements and offline review, the matter involves suspected "
+        "fraudulent trading, high-yield, or crypto inducement directing funds to reported accounts/VPAs under Section 66D IT Act, 2000 and Section 318 BNS, 2023."
+    ),
+    "impersonation": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported allegations describe unlawful impersonation of authorities to extort funds, "
+        "attracting Section 66D IT Act, 2000 and Sections 204, 308, 318, and 319 BNS, 2023."
+    ),
+    "task_job": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported allegations indicate prepaid task or recruitment fraud extracting deposits before blocking withdrawals "
+        "under Section 66D IT Act, 2000 and Section 318 BNS, 2023."
+    ),
+    "ecommerce": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported statements allege non-delivery after electronic payment, potentially constituting offences "
+        "under Section 66D IT Act, 2000 and Section 318 BNS, 2023."
+    ),
+    "loan_extortion": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported allegations indicate unlicensed lending or harassment/extortion under Sections 66E/67 IT Act, 2000 and Sections 308/351 BNS, 2023."
+    ),
+    "sextortion": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported allegations indicate cyber coercion/blackmail under Sections 66E/67 IT Act, 2000 and Section 308 BNS, 2023."
+    ),
+    "malware": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Complaint-reported statements allege malicious app/APK distribution and unauthorised debits under Sections 43/66/66F IT Act, 2000."
+    ),
+    "default": (
+        "The target webpage was not verified because live sandbox capture failed/was unavailable. "
+        "Human review is based on complaint-reported facts and offline intelligence under the IT Act, 2000 and BNS, 2023; "
+        "any action remains subject to corroboration and Nodal Officer approval."
+    ),
+}
+
+
+def _is_page_capture_verified(record: dict) -> bool:
+    """Return True only when Zone B actually captured a live webpage cleanly."""
+    if str(record.get("indicator_type") or "domain").lower() not in ("domain", "url"):
+        return False
+    if record.get("capture_failure_reason"):
+        return False
+    if record.get("site_online") is False:
+        return False
+    status = record.get("http_status")
+    if status is None:
+        return False
+    try:
+        if int(status) >= 400:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return bool(record.get("screenshot_sha256") or record.get("html_sha256") or record.get("site_online"))
+
+
+def _extract_complaint_financial_details(record: dict) -> Dict[str, Any]:
+    """Collect complaint-reported amounts lost, UPI IDs, bank accounts, and IFSCs for notices."""
+    narrative = str(record.get("raw_narrative") or "")
+    amounts: List[str] = []
+    if record.get("reported_amount_lost"):
+        amounts.append(str(record["reported_amount_lost"]).strip())
+    for cur_sym, amt in re.findall(r"\b(rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", narrative, re.IGNORECASE):
+        amounts.append(f"{cur_sym.strip()} {amt}".strip())
+    # Deduplicate case-insensitively while preserving order
+    seen_a = set()
+    uniq_amounts = []
+    for a in amounts:
+        k = a.lower()
+        if k not in seen_a:
+            seen_a.add(k)
+            uniq_amounts.append(a)
+
+    pay_ids = (record.get("payment_intel") or {}).get("identifiers") or {}
+    if not pay_ids and narrative:
+        try:
+            from backend.app.scoring.payment_intel import _extract_bank_accounts, _extract_vpas_from_text
+            n_vpas, _ = _extract_vpas_from_text(narrative)
+            n_banks, n_ifscs, _ = _extract_bank_accounts(narrative)
+        except Exception:
+            n_vpas, n_banks, n_ifscs = [], [], []
+    else:
+        n_vpas, n_banks, n_ifscs = [], [], []
+
+    upis = list(dict.fromkeys([*(record.get("linked_upi_ids") or []), *(pay_ids.get("upi_vpas") or []), *n_vpas]))
+    banks = list(dict.fromkeys([*(record.get("linked_bank_accounts") or []), *(pay_ids.get("bank_accounts") or []), *n_banks]))
+    ifscs = list(dict.fromkeys([*(record.get("linked_ifsc_codes") or []), *(pay_ids.get("ifsc_codes") or []), *n_ifscs]))
+    return {
+        "amount_lost_text": ", ".join(uniq_amounts) if uniq_amounts else "Not specified in complaint",
+        "upi_ids": upis,
+        "bank_accounts": banks,
+        "ifsc_codes": ifscs,
+    }
+
+
+def select_justification_template(category: Optional[str], *, page_captured_online: bool = True) -> Tuple[str, str]:
+    """Select an evidence-appropriate statutory justification template without overclaiming failed captures."""
     cat = str(category or "").strip().lower()
+    templates = JUSTIFICATION_TEMPLATES if page_captured_online else UNVERIFIED_CAPTURE_TEMPLATES
     if any(k in cat for k in ("phish", "credential", "kyc", "banking", "spoof")):
-        return "phishing", JUSTIFICATION_TEMPLATES["phishing"]
+        return "phishing", templates["phishing"]
     if any(k in cat for k in ("invest", "trading", "crypto", "ponzi", "forex", "stock")):
-        return "investment", JUSTIFICATION_TEMPLATES["investment"]
+        return "investment", templates["investment"]
     if any(k in cat for k in ("arrest", "impersonat", "cbi", "police", "customs", "fedex")):
-        return "impersonation", JUSTIFICATION_TEMPLATES["impersonation"]
+        return "impersonation", templates["impersonation"]
     if any(k in cat for k in ("task", "job", "part-time", "work from home", "reward")):
-        return "task_job", JUSTIFICATION_TEMPLATES["task_job"]
+        return "task_job", templates["task_job"]
     if any(k in cat for k in ("ecommerce", "e-commerce", "shopping", "marketplace", "store", "ticket")):
-        return "ecommerce", JUSTIFICATION_TEMPLATES["ecommerce"]
+        return "ecommerce", templates["ecommerce"]
     if any(k in cat for k in ("loan", "credit app", "extort")):
-        return "loan_extortion", JUSTIFICATION_TEMPLATES["loan_extortion"]
+        return "loan_extortion", templates["loan_extortion"]
     if any(k in cat for k in ("sextort", "blackmail", "morphed")):
-        return "sextortion", JUSTIFICATION_TEMPLATES["sextortion"]
+        return "sextortion", templates["sextortion"]
     if any(k in cat for k in ("malware", "apk", "trojan", "spyware")):
-        return "malware", JUSTIFICATION_TEMPLATES["malware"]
-    return "default", JUSTIFICATION_TEMPLATES["default"]
+        return "malware", templates["malware"]
+    return "default", templates["default"]
 
 
 def _safe_token(value: str, fallback: str = "unknown") -> str:
@@ -111,10 +216,12 @@ def _safe_legal_out_path(
     return str(target)
 
 
-def _format_confirmed_flags(record: dict) -> List[str]:
-    """Summarize confirmed and noted website/payment red flags for notice evidence sections."""
+def _format_confirmed_flags(record: dict, *, page_captured_online: Optional[bool] = None) -> List[str]:
+    """Summarize red flags cleanly, marking complaint-only or unverified-page claims honestly."""
+    if page_captured_online is None:
+        page_captured_online = _is_page_capture_verified(record)
     lines: List[str] = []
-    for label, key in (("Web Flag", "website_red_flags"), ("Payment Flag", "payment_red_flags")):
+    for label, key in (("Web Flag", "website_red_flags"), ("Payment Flag", "payment_red_flags"), ("Complaint Flag", "complaint_red_flags")):
         flags = record.get(key) or []
         for f in flags:
             if not isinstance(f, dict):
@@ -123,10 +230,18 @@ def _format_confirmed_flags(record: dict) -> List[str]:
             if status is False:
                 continue
             fid = f.get("rule_id") or f.get("flag_id") or f.get("id") or "FLAG"
-            desc = f.get("criterion") or f.get("description") or f.get("title") or fid
+            desc = f.get("label") or f.get("criterion") or f.get("description") or f.get("title") or fid
             ev = f.get("evidence") or f.get("matched_evidence") or ""
-            confirm_tag = "OFFICER-CONFIRMED" if status is True else "DETECTED (PENDING FLAG-LEVEL TAG)"
-            entry = f"[{confirm_tag}] {label} {fid}: {desc}"
+            is_complaint_claim = key == "complaint_red_flags" or fid.startswith("CNT_") or fid.startswith("CMP_") or (not page_captured_online)
+            if key == "complaint_red_flags" or not page_captured_online:
+                source_tag = "COMPLAINT-REPORTED"
+            elif status is True:
+                source_tag = "OFFICER-CONFIRMED"
+            else:
+                source_tag = "DETECTED (PENDING FLAG-LEVEL TAG)"
+            if is_complaint_claim and status is True and not page_captured_online:
+                source_tag = "COMPLAINT-REPORTED / REVIEWED (PAGE NOT VERIFIED)"
+            entry = f"[{source_tag}] {label} {fid}: {desc}"
             if ev:
                 entry += f" | Evidence: {str(ev)[:160]}"
             lines.append(entry)
@@ -232,13 +347,15 @@ def _write_docx_and_pdf(
 
 
 def generate_section_79_notice_bundle(record: dict) -> Dict[str, Any]:
-    """Generate both DOCX and PDF drafts of a Section 79(3)(b) IT Act notice for legal review."""
+    """Generate both DOCX and PDF drafts of a Section 79(3)(b) IT Act notice grounded strictly in verified evidence."""
     now_utc = datetime.now(timezone.utc)
     complaint_id = record.get("ncrp_complaint_id") or record.get("complaint_reference") or "NCRP-UNSPECIFIED"
     domain = record.get("domain") or "unknown.invalid"
     human_category = record.get("final_category") or record.get("officer_final_category") or record.get("ai_fraud_type") or "Cyber Fraud"
     ai_category = record.get("ai_fraud_type") or human_category
-    template_key, justification_text = select_justification_template(human_category)
+    page_captured_online = _is_page_capture_verified(record)
+    template_key, justification_text = select_justification_template(human_category, page_captured_online=page_captured_online)
+    fin = _extract_complaint_financial_details(record)
 
     verification_status = record.get("officer_verification_status") or "Confirmed"
     reviewer = record.get("verified_by") or "Authorised Reviewer"
@@ -247,7 +364,7 @@ def generate_section_79_notice_bundle(record: dict) -> Dict[str, Any]:
     approved_at = record.get("nodal_approved_at") or "Recorded upon approval"
     approval_status = record.get("nodal_approval_status") or "Approved"
 
-    flag_lines = _format_confirmed_flags(record)
+    flag_lines = _format_confirmed_flags(record, page_captured_online=page_captured_online)
     attachments = record.get("evidence_attachments") or []
     attachment_refs = [
         f"• Attached Evidence: {a.get('filename') or a.get('title') or 'attachment'} "
@@ -255,6 +372,13 @@ def generate_section_79_notice_bundle(record: dict) -> Dict[str, Any]:
         for a in attachments
         if isinstance(a, dict)
     ]
+
+    capture_outcome_str = (
+        f"HTTP {record.get('http_status')} — Page captured in isolated sandbox"
+        if page_captured_online
+        else f"Page was NOT verified (capture failed / unavailable: {record.get('capture_failure_reason') or 'No live webpage captured'}; claims from complaint are complaint-reported)"
+    )
+    overall_reason = (record.get("score_explanation") or {}).get("overall_formula")
 
     sections: List[Tuple[Optional[str], List[str]]] = [
         (
@@ -267,41 +391,46 @@ def generate_section_79_notice_bundle(record: dict) -> Dict[str, Any]:
             ],
         ),
         (
-            "1. Human-Verified Classification & Statutory Justification",
+            "1. Human-Verified Classification & Evidence-Bounded Justification",
             [
                 f"• Human-Verified Fraud Classification: {human_category} (Verification Status: {verification_status})",
                 f"• Initial AI Classification Baseline: {ai_category} (Confidence: {record.get('ai_confidence', 'N/A')})",
+                f"• Webpage Verification Status: {capture_outcome_str}",
                 f"• Justification Basis [{template_key}]: {justification_text}",
                 (
-                    f"Whereas official complaint {complaint_id} was examined under cyber patrolling and human-verified "
-                    f"as '{human_category}', actual knowledge is hereby framed as a DRAFT notice under Section 79(3)(b) "
+                    f"Whereas complaint {complaint_id} was examined and reviewed as '{human_category}', actual knowledge "
+                    f"is framed strictly on the verified records below as a DRAFT notice under Section 79(3)(b) "
                     f"of the Information Technology Act, 2000 for authorised legal review prior to any formal intermediary communication."
                 ),
             ],
         ),
         (
-            "2. Target URL, Redirects & Domain Infrastructure Details",
+            "2. Target Resource, Complaint Financial Details & Infrastructure",
             [
-                f"• Target Domain: {domain}",
+                f"• Target Identifier / Domain: {domain}",
                 f"• Original Reported URL: {record.get('original_url') or 'N/A'}",
                 f"• Final Redirected URL: {record.get('final_url') or 'N/A'}",
-                f"• HTTP Status / Access Outcome: {record.get('http_status') or record.get('capture_failure_reason') or 'N/A'}",
+                f"• HTTP Status / Capture Outcome: {capture_outcome_str}",
                 f"• Hosting IP / ASN / Provider: {record.get('hosting_ip') or 'Unknown'} / {record.get('asn') or record.get('hosting_provider') or 'Unknown'}",
                 f"• Domain Registrar: {record.get('registrar') or 'Unknown'}",
-                f"• Verified Risk Assessment: {record.get('risk_level') or 'N/A'} (Website Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}%)",
+                f"• Overall Risk Assessment: {record.get('risk_level') or 'N/A'} (Website Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}% | Complaint Risk: {record.get('complaint_risk_pct', 0)}%)",
+                *([f"• Risk Basis: {overall_reason}"] if overall_reason else []),
+                f"• Complaint-Reported Amount Lost: {fin['amount_lost_text']}",
+                f"• Complaint-Reported UPI ID(s): {', '.join(fin['upi_ids']) if fin['upi_ids'] else 'None recorded'}",
+                f"• Complaint-Reported Bank Account(s): {', '.join(fin['bank_accounts']) if fin['bank_accounts'] else 'None recorded'}" + (f" (IFSC: {', '.join(fin['ifsc_codes'])})" if fin["ifsc_codes"] else ""),
                 f"• Payment Modes / Gateway: {', '.join(record.get('payment_modes') or ['Not Identified'])} ({record.get('payment_gateway') or 'Not Identified'})",
             ],
         ),
         (
             "3. Supporting Evidence References & Cryptographic Manifest",
             [
-                f"• Evidence Vault ID: {record.get('evidence_id') or 'N/A'} | Source: {record.get('evidence_source') or 'sandboxed_playwright_zone_b'}",
+                f"• Evidence Vault ID: {record.get('evidence_id') or 'N/A'} | Source: {record.get('evidence_source') or 'complaint_record' if not page_captured_online else 'sandboxed_playwright_zone_b'}",
                 f"• Evidence Access Timestamp (UTC): {record.get('captured_at') or 'N/A'}",
-                f"• Screenshot SHA-256: {record.get('screenshot_sha256') or 'N/A'}",
-                f"• HTML Snapshot SHA-256: {record.get('html_sha256') or 'N/A'}",
+                f"• Screenshot SHA-256: {record.get('screenshot_sha256') or 'N/A (Page not verified)'}",
+                f"• HTML Snapshot SHA-256: {record.get('html_sha256') or 'N/A (Page not verified)'}",
                 f"• Evidence Record Chain Hash: {record.get('record_hash') or 'N/A'}",
                 f"• Deterministic Manifest SHA-256: {record.get('manifest_sha256') or 'N/A'}",
-                *(flag_lines or ["• Confirmed Red Flags: Refer to attached assessment risk matrix."]),
+                *(flag_lines or ["• Red Flags / Allegations: Refer to complaint-reported details and assessment matrix."]),
                 *attachment_refs,
                 f"• Evidentiary Note: {CHAIN_OF_CUSTODY_DISCLAIMER}",
             ],
@@ -349,22 +478,32 @@ def generate_section_79_notice(record: dict, output_format: str = "docx") -> str
 def generate_section_63_bsa_certificate(record: dict, output_format: str = "docx") -> str:
     complaint_id = record.get("ncrp_complaint_id") or record.get("complaint_reference") or "NCRP-UNSPECIFIED"
     domain = record.get("domain") or "unknown.invalid"
+    page_captured_online = _is_page_capture_verified(record)
+    fin = _extract_complaint_financial_details(record)
+    capture_note = (
+        f"HTTP {record.get('http_status')} — Webpage captured cleanly"
+        if page_captured_online
+        else f"Page was NOT verified (capture failed / unavailable: {record.get('capture_failure_reason') or 'No live webpage captured'}; only local complaint records and failure telemetry are certified)"
+    )
     sections: List[Tuple[Optional[str], List[str]]] = [
         (
             "PART A — DECLARATION BY OFFICER IN CHARGE OF WORKSTATION",
             [
                 (
                     f"I, {record.get('verified_by') or 'Authorised Cyber Patrolling Officer'}, Cyber Crime Wing, do hereby certify "
-                    f"that the electronic record(s) described below were captured and produced from the local Kaaval-AI Investigation "
+                    f"that the electronic record(s) described below were produced from the local Kaaval-AI Investigation "
                     f"Workstation (Workstation ID: CCW-TN-NODE-01) during the regular course of lawful cyber patrolling."
                 ),
                 f"• Draft Status: {DRAFT_STATUS_LABEL}",
                 f"• Case / Complaint Reference: {complaint_id}",
                 f"• Target URL / Domain: {record.get('original_url') or 'N/A'} ({domain})",
                 f"• Final Redirected URL: {record.get('final_url') or 'N/A'}",
+                f"• Capture Verification Status: {capture_note}",
                 f"• Capture Timestamp (UTC): {record.get('captured_at') or 'N/A'}",
-                f"• Evidence Source: {record.get('evidence_source') or 'sandboxed_playwright_zone_b'}",
-                f"• Capture Status / HTTP Code: {record.get('http_status') or record.get('capture_failure_reason') or 'N/A'}",
+                f"• Evidence Source: {record.get('evidence_source') or ('sandboxed_playwright_zone_b' if page_captured_online else 'complaint_record')}",
+                f"• Complaint-Reported Amount Lost: {fin['amount_lost_text']}",
+                f"• Complaint-Reported UPI ID(s): {', '.join(fin['upi_ids']) if fin['upi_ids'] else 'None recorded'}",
+                f"• Complaint-Reported Bank Account(s): {', '.join(fin['bank_accounts']) if fin['bank_accounts'] else 'None recorded'}",
                 "• Device Condition: The computer workstation and isolated sandbox container were operating properly at all material times.",
                 "Signature of Officer in Charge: ______________________",
             ],
@@ -398,27 +537,39 @@ def generate_section_63_bsa_certificate(record: dict, output_format: str = "docx
 def generate_bnss_freeze_draft(record: dict, output_format: str = "docx") -> str:
     complaint_id = record.get("ncrp_complaint_id") or record.get("complaint_reference") or "NCRP-UNSPECIFIED"
     domain = record.get("domain") or "unknown.invalid"
+    page_captured_online = _is_page_capture_verified(record)
+    fin = _extract_complaint_financial_details(record)
+    cap_msg = (
+        f"Verified HTTP {record.get('http_status')}"
+        if page_captured_online
+        else f"Page was NOT verified ({record.get('capture_failure_reason') or 'No live webpage captured'}; financial claims are complaint-reported)"
+    )
     sections: List[Tuple[Optional[str], List[str]]] = [
         (
             "1. Statutory Context & Non-Auto-Execution Notice",
             [
                 f"Draft Status: {DRAFT_STATUS_LABEL}",
                 "Reference: Investigation under Sections 106 / 107 of the Bharatiya Nagarik Suraksha Sanhita (BNSS), 2023 (Subject to Legal Validation)",
-                f"Complaint Reference: {complaint_id} | Target Domain: {domain}",
+                f"Complaint Reference: {complaint_id} | Target Identifier: {domain}",
+                f"Page Verification Status: {cap_msg}",
                 (
-                    "Note: This draft is generated strictly as an investigative aid following NetworkX transaction pattern analysis "
-                    "and Nodal Officer review; it requires formal legal validation and Magistrate/Authorised Officer approval prior to dispatch."
+                    "Note: This draft is generated strictly as an investigative aid following "
+                    "NCRP complaint review and Nodal Officer approval; it requires formal legal validation and Magistrate/Authorised Officer approval prior to dispatch."
                 ),
             ],
         ),
         (
-            "2. Payment & Verification Summary",
+            "2. Complaint Financial Details, Payment & Verification Summary",
             [
+                f"• Overall Risk Level: {record.get('risk_level') or 'N/A'} (Website: {record.get('website_risk_pct', 0)}% | Payment: {record.get('payment_risk_pct', 0)}% | Complaint: {record.get('complaint_risk_pct', 0)}%)",
+                f"• Complaint-Reported Amount Lost: {fin['amount_lost_text']}",
+                f"• Complaint-Reported UPI ID(s): {', '.join(fin['upi_ids']) if fin['upi_ids'] else 'None recorded'}",
+                f"• Complaint-Reported Bank Account(s): {', '.join(fin['bank_accounts']) if fin['bank_accounts'] else 'None recorded'}" + (f" (IFSC: {', '.join(fin['ifsc_codes'])})" if fin["ifsc_codes"] else ""),
                 f"• Identified Payment Modes: {', '.join(record.get('payment_modes') or ['Not Identified'])}",
                 f"• Payment Risk Score: {record.get('payment_risk_pct', 0)}%",
                 f"• Human-Verified Category: {record.get('final_category') or record.get('ai_fraud_type') or 'Under Review'}",
                 f"• Reviewer: {record.get('verified_by') or 'N/A'} | Nodal Approver: {record.get('nodal_approved_by') or 'N/A'}",
-                f"• Officer Remarks: {record.get('officer_remarks') or 'Suspected mule beneficiary linked to NCRP fraud complaint.'}",
+                f"• Officer Remarks: {record.get('officer_remarks') or 'Complaint-reported fraud transfer under NCRP investigation.'}",
                 "Authorised Investigating Officer: ______________________",
             ],
         ),
@@ -441,26 +592,33 @@ def generate_section_94_bnss_notice(record: dict, output_format: str = "docx") -
     complaint_id = record.get("ncrp_complaint_id") or record.get("complaint_reference") or "NCRP-UNSPECIFIED"
     domain = record.get("domain") or "unknown.invalid"
     human_category = record.get("final_category") or record.get("officer_final_category") or record.get("ai_fraud_type") or "Cyber Fraud"
+    page_captured_online = _is_page_capture_verified(record)
+    fin = _extract_complaint_financial_details(record)
+    cap_msg = (
+        f"Verified HTTP {record.get('http_status')}"
+        if page_captured_online
+        else f"Page was NOT verified ({record.get('capture_failure_reason') or 'No live webpage captured'}; claims below reflect complaint-reported details)"
+    )
 
     case_lines = [
         f"Draft Status: {DRAFT_STATUS_LABEL}",
         f"Notice Ref: CCW/TN/S94/{complaint_id}/{now_utc.strftime('%Y%m%d')}",
         f"Date (UTC): {now_utc.strftime('%d-%m-%Y %H:%M UTC')}",
+        f"Page Verification Status: {cap_msg}",
         (
             f"Whereas an investigation is being conducted in connection with NCRP Cyber Crime Complaint ({complaint_id}) "
-            f"concerning verified classification '{human_category}' (Risk Level: {record.get('risk_level') or 'N/A'} | "
-            f"Web Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}%), "
+            f"concerning verified classification '{human_category}' (Overall Risk Level: {record.get('risk_level') or 'N/A'} | "
+            f"Web Risk: {record.get('website_risk_pct', 0)}% | Payment Risk: {record.get('payment_risk_pct', 0)}% | Complaint Risk: {record.get('complaint_risk_pct', 0)}%), "
             f"production of the electronic records below is drafted under Section 94 BNSS, 2023."
         ),
         f"• Target Domain / Original URL: {domain} ({record.get('original_url') or 'N/A'})",
         f"• Final Redirected URL: {record.get('final_url') or 'N/A'}",
         f"• Hosting IP / Registrar / ASN: {record.get('hosting_ip') or 'Unknown'} / {record.get('registrar') or 'Unknown'} / {record.get('asn') or record.get('hosting_provider') or 'Unknown'}",
+        f"• Complaint-Reported Amount Lost: {fin['amount_lost_text']}",
+        f"• Complaint-Reported UPI ID(s) / VPAs: {', '.join(fin['upi_ids']) if fin['upi_ids'] else 'None recorded'}",
+        f"• Complaint-Reported Bank Account(s): {', '.join(fin['bank_accounts']) if fin['bank_accounts'] else 'None recorded'}" + (f" (IFSC: {', '.join(fin['ifsc_codes'])})" if fin["ifsc_codes"] else ""),
         f"• Payment Modes / Gateway: {', '.join(record.get('payment_modes') or ['Not Identified'])} ({record.get('payment_gateway') or 'Not Identified'})",
     ]
-    if record.get("linked_upi_ids"):
-        case_lines.append(f"• Linked UPI IDs / VPAs: {', '.join(record['linked_upi_ids'])}")
-    if record.get("linked_bank_accounts"):
-        case_lines.append(f"• Linked Bank Account(s): {', '.join(record['linked_bank_accounts'])}")
     if record.get("linked_phones"):
         case_lines.append(f"• Linked Mobile Number(s): {', '.join(record['linked_phones'])}")
     if record.get("linked_emails"):

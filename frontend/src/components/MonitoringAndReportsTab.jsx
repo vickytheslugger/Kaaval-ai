@@ -385,7 +385,7 @@ export function ReportsAndExportsTab({
                   <tr key={a.id}>
                     <td><strong>{a.domain}</strong></td>
                     <td>{a.ncrp_complaint_id}</td>
-                    <td><span className={`badge ${a.risk_level}`}>{a.risk_level} ({a.website_risk_pct}%)</span></td>
+                    <td><span className={`badge ${a.risk_level}`}>{a.risk_level} ({a.overall_risk_pct ?? a.website_risk_pct}%)</span></td>
                     <td><span className={`badge ${verified ? "Confirmed" : "pending"}`}>{a.officer_verification_status}</span></td>
                     <td><span className={`badge ${approved ? "Approved" : "pending"}`}>{a.nodal_approval_status || "Pending"}</span></td>
                     <td>

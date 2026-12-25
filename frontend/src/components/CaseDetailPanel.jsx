@@ -211,10 +211,16 @@ export function CaseDetailPanel({
             <div className="intel-cell">
               <div className="k">HTTP Status &amp; Outcome</div>
               <div className="v">
-                {detail.http_status ?? "No HTTP Response"}{" "}
-                <span className={`badge ${detail.capture_failure_reason ? "FAILED_ACCESS" : "CAPTURED"}`}>
-                  {detail.capture_failure_reason ? `FAILED (${detail.capture_failure_reason})` : "CAPTURED"}
-                </span>
+                {detail.indicator_type && detail.indicator_type !== "domain" && detail.indicator_type !== "url" && !detail.original_url ? (
+                  <span className="badge pending">NO WEBSITE IN COMPLAINT ({String(detail.indicator_type).toUpperCase()})</span>
+                ) : (
+                  <>
+                    {detail.http_status ?? "No HTTP Response"}{" "}
+                    <span className={`badge ${detail.capture_failure_reason ? "FAILED_ACCESS" : "CAPTURED"}`}>
+                      {detail.capture_failure_reason ? `FAILED (${detail.capture_failure_reason})` : "CAPTURED"}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
             <div className="intel-cell">
@@ -529,6 +535,11 @@ export function CaseDetailPanel({
 
           {detail.score_explanation?.website_formula && (
             <div className="disclaimer-box" style={{ marginBottom: 8 }}>
+              {detail.score_explanation.overall_formula && (
+                <div style={{ fontSize: 12, marginBottom: 4, color: "#e2e8f0" }}>
+                  <strong>Overall Risk Basis:</strong> {detail.score_explanation.overall_formula}
+                </div>
+              )}
               <div style={{ fontSize: 12 }}>
                 <strong>Score Breakdown:</strong> Website ({detail.score_explanation.website_formula}) • Payment ({detail.score_explanation.payment_formula})
                 {detail.score_explanation.complaint_formula ? ` • Complaint (${detail.score_explanation.complaint_formula})` : ""}

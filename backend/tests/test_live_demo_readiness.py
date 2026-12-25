@@ -1090,6 +1090,274 @@ class TestLiveDemoReadiness(unittest.TestCase):
         self.assertEqual(st["feed_matched_indicators"], 3)
         self.assertEqual(st["blacklisted_indicators"], 1500)
 
+    def test_notice_reflects_failed_capture_and_includes_complaint_financials(self) -> None:
+        import tempfile
+        from docx import Document
+        from backend.app.legal.doc_generator import (
+            LEGAL_OUTPUT_DIR,
+            generate_bnss_freeze_draft,
+            generate_section_63_bsa_certificate,
+            generate_section_79_notice_bundle,
+            generate_section_94_bnss_notice,
+        )
+
+        record = {
+            "ncrp_complaint_id": "NCRP-FAILCAP-77",
+            "domain": "offline-lure.invalid",
+            "original_url": "https://offline-lure.invalid/kyc",
+            "final_url": None,
+            "http_status": None,
+            "capture_failure_reason": "DNS resolution failure",
+            "site_online": False,
+            "indicator_type": "domain",
+            "raw_narrative": "Paid Rs 24,500 after OTP to scammer77@ybl and A/C 309988776655 IFSC SBIN0004321.",
+            "linked_upi_ids": ["scammer77@ybl"],
+            "linked_bank_accounts": ["309988776655"],
+            "linked_ifsc_codes": ["SBIN0004321"],
+            "ai_fraud_type": "Phishing website",
+            "final_category": "Phishing website",
+            "risk_level": "High",
+            "website_risk_pct": 12.0,
+            "payment_risk_pct": 0.0,
+            "complaint_risk_pct": 70.0,
+            "website_red_flags": [
+                {"rule_id": "DOM_03", "label": "Look-alike or lure domain", "officer_confirmed": True, "evidence": ["domain=offline-lure.invalid"]},
+            ],
+            "complaint_red_flags": [
+                {"rule_id": "CMP_01", "label": "Financial loss reported", "officer_confirmed": None, "evidence": ["reported_amount=Rs 24,500"]},
+            ],
+            "verified_by": "TNCCW-IO-01",
+            "nodal_approved_by": "DIG-TN",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("backend.app.legal.doc_generator.LEGAL_OUTPUT_DIR", Path(tmp)):
+                bundle = generate_section_79_notice_bundle(record)
+                s63 = generate_section_63_bsa_certificate(record)
+                bnss = generate_bnss_freeze_draft(record)
+                s94 = generate_section_94_bnss_notice(record)
+
+                for p_path in (bundle["docx_path"], s63, bnss, s94):
+                    text = "\n".join(p.text for p in Document(p_path).paragraphs)
+                    low = text.lower()
+                    self.assertNotIn("technical verification confirms", low)
+                    self.assertNotIn("technical inspection confirms", low)
+                    self.assertIn("not verified", low)
+                    self.assertIn("24,500", text)
+                    self.assertIn("scammer77@ybl", text)
+                    self.assertIn("309988776655", text)
+
+                s79_text = "\n".join(p.text for p in Document(bundle["docx_path"]).paragraphs)
+                self.assertIn("COMPLAINT-REPORTED", s79_text)
+
+    def test_overall_risk_uses_complaint_and_feed_without_feed_only_fp(self) -> None:
+        from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules
+
+        rules = load_rules()
+        # 1. Money lost + OTP shared + feed match -> must NOT be "Low" (must be High/Critical) and explain why
+        combo = evaluate_dual_risk_in_memory(
+            domain="shared-lure.pages.dev",
+            narrative="Entered OTP on fake KYC link and lost Rs 18,500 to mule@okaxis.",
+            correlation_status="New",
+            blacklist_status="Reported",
+            is_lookalike=False,
+            zone_b={
+                "site_online": False,
+                "original_url": "https://shared-lure.pages.dev/kyc",
+                "capture_failure_reason": "DNS resolution failure",
+                "detected_elements": {},
+                "decoded_qr_payloads": [],
+                "domain_intel": {},
+            },
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertIn(combo["risk_level"], ("High", "Critical"))
+        self.assertFalse(combo["blacklist_only_match"])
+        self.assertTrue(combo["score_explanation"]["feed_corroborated"])
+        self.assertIn("threat-feed match", combo["score_explanation"]["overall_formula"].lower())
+        self.assertIn("CMP_01", combo["score_explanation"]["overall_formula"])
+        self.assertIn("CMP_02", combo["score_explanation"]["overall_formula"])
+
+        # 2. Threat-feed match ALONE without money lost, OTP, or page/payment flags -> must stay "Low"
+        feed_only = evaluate_dual_risk_in_memory(
+            domain="neutral-feed-only.example",
+            narrative="Citizen submitted URL https://neutral-feed-only.example/x for check.",
+            correlation_status="New",
+            blacklist_status="Confirmed Blacklisted",
+            is_lookalike=False,
+            zone_b={
+                "site_online": True,
+                "http_status": 200,
+                "original_url": "https://neutral-feed-only.example/x",
+                "final_url": "https://neutral-feed-only.example/x",
+                "page_title": "Static Page",
+                "visible_text": "Hello world.",
+                "detected_elements": {"login_form": False, "suspicious_claims": False, "payment_page": False},
+                "decoded_qr_payloads": [],
+                "domain_intel": {"domain_age_days": 1500},
+            },
+            rules=rules,
+            use_llm=False,
+        )
+        self.assertEqual(feed_only["risk_level"], "Low")
+        self.assertTrue(feed_only["blacklist_only_match"])
+        self.assertIn("alone cannot prove fraud", feed_only["score_explanation"]["overall_formula"])
+
+    def test_non_website_phone_upi_telegram_crypto_cases_scored_and_queued(self) -> None:
+        from backend.app import main as main_mod
+        from backend.app.agents.workflow import run_complaint_only_investigation
+
+        inserted = []
+
+        class _NWCur:
+            def __init__(self):
+                self._one = None
+                self._many = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=()):
+                s = " ".join(str(sql).split())
+                if "FROM indicators WHERE id = %s" in s:
+                    self._one = {"complaint_id": "comp-nw-1", "normalized_value": "fraud@okaxis"}
+                elif "INSERT INTO risk_assessments" in s:
+                    self._one = {"id": f"nw-assm-{len(inserted)+1}"}
+                    inserted.append((s, params))
+                else:
+                    self._one = None
+                    self._many = []
+
+            def fetchone(self):
+                return self._one
+
+            def fetchall(self):
+                return list(self._many)
+
+        class _NWConn:
+            def cursor(self):
+                return _NWCur()
+
+        conn = _NWConn()
+        res_upi = run_complaint_only_investigation(
+            conn,
+            indicator_id="ind-nw-upi",
+            complaint_id="comp-nw-1",
+            ncrp_complaint_id="TN-NW-UPI-01",
+            indicator_type="upi_id",
+            target_value="fraud@okaxis",
+            narrative="Caller 94441 11223 asked for OTP during screen share and debited Rs 22,000 into fraud@okaxis.",
+            correlation_status="New",
+        )
+        self.assertTrue(res_upi["non_website_case"])
+        self.assertGreaterEqual(res_upi["complaint_risk_pct"], 50.0)
+        self.assertIn(res_upi["risk_level"], ("High", "Critical"))
+        self.assertEqual(res_upi["website_risk_pct"], 0.0)
+
+        res_btc = run_complaint_only_investigation(
+            conn,
+            indicator_id="ind-nw-btc",
+            complaint_id="comp-nw-2",
+            ncrp_complaint_id="TN-NW-BTC-02",
+            indicator_type="crypto_wallet",
+            target_value="bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+            narrative="Telegram admin @crypto_vip_mentor defrauded Rs 1,20,000 worth BTC sent to bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh.",
+            correlation_status="New",
+        )
+        self.assertGreaterEqual(res_btc["complaint_risk_pct"], 50.0)
+        self.assertIn(res_btc["risk_level"], ("High", "Critical"))
+        self.assertEqual(len(inserted), 2)
+
+    def test_step4_benign_fp_reduction_and_multilingual_fraud_recall(self) -> None:
+        from backend.app.scoring.risk_engine import evaluate_dual_risk_in_memory, load_rules, score_complaint_risk
+
+        rules = load_rules()
+        # Benign delivery delay, government downtime query, and Tamil OTP awareness must stay Low (0%)
+        benign_cases = [
+            (
+                "razorpay.com",
+                "Paid merchant order via official https://razorpay.com gateway; item delivery delayed by 3 days, requesting courier follow-up.",
+                {"domain_age_days": 3000},
+                {"visible_text": "Razorpay Checkout Support helpline 18001234567"},
+            ),
+            (
+                "tnesevai.tn.gov.in",
+                "Submitted income certificate application on https://www.tnesevai.tn.gov.in; checking portal downtime status.",
+                {"domain_age_days": 2000},
+                {"visible_text": "Government of Tamil Nadu e-Sevai helpdesk 18004251333"},
+            ),
+            (
+                "rbi.org.in",
+                "விழிப்புணர்வு: எந்த வங்கியும் OTP அல்லது PIN கேட்காது. https://rbi.org.in வழிகாட்டுதலை படிக்கவும்.",
+                {"domain_age_days": 4000},
+                {"visible_text": "Reserve Bank of India Public Awareness"},
+            ),
+        ]
+        for dom, narr, intel, zb_extra in benign_cases:
+            res = evaluate_dual_risk_in_memory(
+                domain=dom,
+                narrative=narr,
+                correlation_status="New",
+                blacklist_status="Not Found",
+                is_lookalike=False,
+                zone_b={
+                    "site_online": True,
+                    "http_status": 200,
+                    "original_url": f"https://{dom}",
+                    "final_url": f"https://{dom}",
+                    "domain_intel": intel,
+                    "detected_elements": {},
+                    "decoded_qr_payloads": [],
+                    **zb_extra,
+                },
+                rules=rules,
+                use_llm=False,
+            )
+            self.assertEqual(res["complaint_risk_pct"], 0.0, msg=f"Unexpected complaint risk on benign {dom}: {res['complaint_red_flags']}")
+            self.assertEqual(res["risk_level"], "Low", msg=f"Unexpected risk level on benign {dom}: {res['score_explanation']}")
+
+        # Real unseen fraud patterns (BEC draining, Tanglish pochu, Tamil debit, loan APK fee) must score >= 50% (High+)
+        fraud_narratives = [
+            "WhatsApp wa.me/919888777666 impersonated our director and sent urgent vendor invoice draining Rs 85000.",
+            "Bro WhatsApp +91 90031 22334 part time YouTube task nu solli Rs 12000 pochu.",
+            "உங்கள் வங்கி கணக்கு முடக்கப்பட்டது. OTP பதிவிட்டதும் ரூ 32000 கழிந்தது.",
+            "Instant loan APK demanded Rs 3500 processing fee to quickcash99@okicici.",
+        ]
+        for narr in fraud_narratives:
+            cr = score_complaint_risk(narr, rules=rules)
+            self.assertGreaterEqual(cr["complaint_risk_pct"], 50.0, msg=f"Recall miss on: {narr} -> {cr}")
+
+        # Inflected English stems & Tanglish loss stems must match cleanly, while bare login_form + feed-only must stay Low
+        inflected = [
+            "Caller blackmailed Rs 35,000 using morphed images sent to threat99@axl.",
+            "Officer impersonator demanded Rs 14,500 customs handling fee via fee@okicici.",
+            "Hotel task deposit Rs 36,000 kattinen appo account block pannitanga.",
+        ]
+        for narr in inflected:
+            cr = score_complaint_risk(narr, rules=rules)
+            self.assertGreaterEqual(cr["complaint_risk_pct"], 50.0, msg=f"Inflection recall miss on: {narr} -> {cr}")
+
+        from backend.app.scoring.risk_engine import compute_overall_risk
+        feed_only_login = compute_overall_risk(
+            website_risk_pct=0.0,
+            payment_risk_pct=0.0,
+            complaint_risk_pct=0.0,
+            blacklist_status="Reported",
+            web_confirmed_flags=[{"rule_id": "COR_01", "weight": 25.0}],
+            pay_confirmed_flags=[],
+            complaint_red_flags=[],
+            is_benign=False,
+            is_established_clean=False,
+            is_lookalike=False,
+            elems={"login_form": True},
+            thresholds=rules["thresholds"],
+        )
+        self.assertEqual(feed_only_login["risk_level"], "Low")
+        self.assertTrue(feed_only_login["blacklist_only_match"])
+
 
 if __name__ == "__main__":
     unittest.main()

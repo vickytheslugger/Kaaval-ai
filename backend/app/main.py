@@ -36,7 +36,7 @@ from backend.app.db.migrations import ensure_schema_migrations
 from backend.app.agents.extractor import extract_indicators, extract_indicators_with_metadata
 from backend.app.agents.platforms import SOCIAL_PLATFORM_DOMAINS, is_social_platform_domain
 from backend.app.agents.correlator import correlate_indicator
-from backend.app.agents.workflow import run_agentic_investigation
+from backend.app.agents.workflow import run_agentic_investigation, run_complaint_only_investigation
 from backend.app.ingestion.doc_parser import (
     extract_ack_id,
     parse_complaint_document,
@@ -575,6 +575,7 @@ def list_complaints(
             rows = [dict(r) for r in cur.fetchall()]
             all_doms = [d for r in rows for d in (r.get("domains") or [])]
             op_map = get_domain_operational_statuses(conn, all_doms)
+            from backend.app.scoring.risk_engine import score_complaint_risk
             for r in rows:
                 doms = [str(d).lower().removeprefix("www.") for d in (r.get("domains") or []) if d]
                 um = any(op_map.get(d, {}).get("under_monitoring") for d in doms)
@@ -587,6 +588,9 @@ def list_complaints(
                 r["under_monitoring"] = um
                 r["previously_actioned"] = pa
                 r["operational_statuses"] = ops
+                cr = score_complaint_risk(r.get("raw_narrative") or "")
+                r["complaint_risk_pct"] = cr["complaint_risk_pct"]
+                r["complaint_risk_level"] = cr["complaint_risk_level"]
             return rows
     finally:
         conn.close()
@@ -765,6 +769,63 @@ def _execute_agentic_pipeline(
                 )
                 existing_assessments = [dict(r) for r in (cur.fetchall() or [])]
 
+            non_web_rows: List[Dict[str, Any]] = []
+            if not (not force_rescan and existing_assessments):
+                nw_clauses = [
+                    "COALESCE(c.is_archived, FALSE) = FALSE",
+                    "i.indicator_type IN ('upi_id', 'crypto_wallet', 'bank_acc', 'phone', 'social_handle', 'ifsc', 'email')",
+                    """NOT EXISTS (
+                        SELECT 1 FROM indicators i_dom
+                        WHERE i_dom.complaint_id = c.id
+                          AND i_dom.indicator_type = 'domain'
+                          AND LOWER(i_dom.normalized_value) != ALL(%s)
+                    )""",
+                ]
+                nw_params: List[Any] = [sorted(SOCIAL_PLATFORM_DOMAINS)]
+                if complaint_ids:
+                    nw_clauses.append("c.ncrp_complaint_id = ANY(%s)")
+                    nw_params.append(list(complaint_ids))
+                elif complaint_id:
+                    nw_clauses.append("c.ncrp_complaint_id = %s")
+                    nw_params.append(complaint_id)
+                if not force_rescan:
+                    nw_clauses.append(
+                        """NOT EXISTS (
+                            SELECT 1 FROM risk_assessments ra
+                            JOIN indicators i_ra ON i_ra.id = ra.indicator_id
+                            WHERE i_ra.complaint_id = c.id
+                        )"""
+                    )
+                cur.execute(
+                    f"""
+                    SELECT DISTINCT ON (c.id)
+                        i.id AS indicator_id,
+                        i.complaint_id,
+                        i.indicator_type,
+                        i.raw_value AS indicator_raw_value,
+                        i.normalized_value AS target_value,
+                        i.correlation_status,
+                        c.ncrp_complaint_id,
+                        c.raw_narrative
+                    FROM complaints c
+                    JOIN indicators i ON i.complaint_id = c.id
+                    WHERE {' AND '.join(nw_clauses)}
+                    ORDER BY c.id,
+                        CASE i.indicator_type
+                            WHEN 'upi_id' THEN 1
+                            WHEN 'crypto_wallet' THEN 2
+                            WHEN 'bank_acc' THEN 3
+                            WHEN 'phone' THEN 4
+                            WHEN 'social_handle' THEN 5
+                            WHEN 'ifsc' THEN 6
+                            ELSE 7
+                        END,
+                        i.first_seen ASC
+                    """,
+                    tuple(nw_params),
+                )
+                non_web_rows = [dict(r) for r in (cur.fetchall() or [])]
+
         for row in domains:
             dom = row["domain"]
             url = _resolve_target_url_for_complaint(conn, row, dom)
@@ -784,6 +845,25 @@ def _execute_agentic_pipeline(
                 progress_callback=progress_callback,
             )
             results.append(assessment)
+
+        for nw in non_web_rows:
+            t_val = str(nw.get("target_value") or "")
+            t_type = str(nw.get("indicator_type") or "phone")
+            t_status = lookup_threat_intelligence(conn, t_val, indicator_type=t_type).get("status", "Not Found")
+            nw_assessment = run_complaint_only_investigation(
+                conn,
+                indicator_id=str(nw["indicator_id"]),
+                complaint_id=str(nw["complaint_id"]),
+                ncrp_complaint_id=nw["ncrp_complaint_id"],
+                indicator_type=t_type,
+                target_value=t_val,
+                narrative=nw.get("raw_narrative") or "",
+                correlation_status=nw.get("correlation_status") or "New",
+                blacklist_status=t_status,
+                use_llm=use_llm,
+                progress_callback=progress_callback,
+            )
+            results.append(nw_assessment)
 
         conn.commit()
     finally:
@@ -927,7 +1007,13 @@ def _run_live_investigation_worker(
             "existing_assessments": [],
             "skipped_already_assessed": False,
         }
-        if auto_scan and domains and cids:
+        actionable_indicators = [
+            ind
+            for r in ingested["results"]
+            for ind in (r.get("indicators") or [])
+            if ind["type"] in ("domain", "upi_id", "crypto_wallet", "bank_acc", "phone", "social_handle", "ifsc", "email")
+        ]
+        if auto_scan and (domains or actionable_indicators) and cids:
             def _on_progress(stage: str, status: str, message: str, details: Dict[str, Any]) -> None:
                 _update_live_stage(job_id, stage, status, message, details)
                 if details.get("warnings"):
@@ -963,13 +1049,13 @@ def _run_live_investigation_worker(
                             job_id,
                             st_id,
                             "skipped",
-                            "No scannable website/domain required Zone B execution.",
+                            "No scannable website or non-web indicator required execution.",
                         )
         else:
             skip_msg = (
                 "Auto-scan disabled — intake and indicator extraction completed."
                 if not auto_scan
-                else "No scannable website/domain found in complaint; non-web indicators preserved cleanly."
+                else "No actionable domain, phone, UPI, social, or crypto indicators found."
             )
             _update_live_stage(job_id, "sandbox_capture", "skipped", skip_msg)
             _update_live_stage(job_id, "conditional_checks", "skipped", "No web domain investigation required.")
@@ -1289,7 +1375,7 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                 SELECT * FROM (
                     SELECT DISTINCT ON (c.id, LOWER(i.normalized_value))
                            r.id, c.ncrp_complaint_id, c.raw_narrative, c.ingested_at,
-                           i.normalized_value AS domain, i.correlation_status,
+                           i.indicator_type, i.normalized_value AS domain, i.correlation_status,
                            r.website_risk_pct, r.payment_risk_pct, r.risk_level,
                            r.ai_website_type, r.ai_fraud_type, r.ai_confidence,
                            r.officer_verification_status, r.officer_final_category,
@@ -1329,6 +1415,20 @@ def list_assessments(current_user: dict = Depends(require_permissions("investiga
                     cr = score_complaint_risk(r.get("raw_narrative") or "")
                     r["complaint_risk_pct"] = cr["complaint_risk_pct"]
                     r["complaint_risk_level"] = cr["complaint_risk_level"]
+                se = ld.get("score_explanation") if isinstance(ld.get("score_explanation"), dict) else {}
+                r["overall_risk_pct"] = float(
+                    ld.get("overall_pct")
+                    if ld.get("overall_pct") is not None
+                    else (
+                        se.get("overall_pct")
+                        if se.get("overall_pct") is not None
+                        else max(
+                            float(r.get("website_risk_pct") or 0.0),
+                            float(r.get("payment_risk_pct") or 0.0),
+                            float(r.get("complaint_risk_pct") or 0.0),
+                        )
+                    )
+                )
                 r.pop("raw_narrative", None)
             return rows
     finally:
@@ -1688,7 +1788,8 @@ def generate_legal_pack(
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, i.normalized_value AS domain,
+                SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, c.raw_narrative,
+                       i.indicator_type, i.normalized_value AS domain,
                        e.original_url, e.final_url, e.http_status, e.capture_failure_reason,
                        e.domain_intel, e.evidence_source, e.complaint_reference, e.payment_findings,
                        e.manifest, e.manifest_sha256, e.screenshot_sha256, e.html_sha256,
@@ -1724,7 +1825,7 @@ def generate_legal_pack(
                 SELECT indicator_type, normalized_value
                 FROM indicators
                 WHERE complaint_id = %s
-                  AND indicator_type IN ('upi_id', 'phone', 'bank_acc', 'email')
+                  AND indicator_type IN ('upi_id', 'phone', 'bank_acc', 'ifsc', 'crypto_wallet', 'email')
                 ORDER BY first_seen ASC
                 """,
                 (rec["complaint_uuid"],),
@@ -1732,15 +1833,23 @@ def generate_legal_pack(
             linked_rows = cur.fetchall()
 
             dom_intel = rec.get("domain_intel") or {}
+            trace_rows = rec.get("agent_trace") if isinstance(rec.get("agent_trace"), list) else []
+            last_details = (trace_rows[-1].get("details") or {}) if trace_rows else {}
             payload = dict(rec)
+            payload["site_online"] = bool(rec.get("http_status") is not None and not rec.get("capture_failure_reason"))
             payload["final_category"] = rec.get("officer_final_category") or rec.get("ai_fraud_type")
             payload["hosting_ip"] = dom_intel.get("ip")
             payload["registrar"] = dom_intel.get("registrar")
             payload["asn"] = dom_intel.get("asn")
             payload["hosting_provider"] = dom_intel.get("hosting_provider")
+            payload["score_explanation"] = last_details.get("score_explanation") or {}
+            payload["complaint_risk_pct"] = last_details.get("complaint_risk_pct", 0.0)
+            payload["complaint_risk_level"] = last_details.get("complaint_risk_level", "Low")
+            payload["complaint_red_flags"] = last_details.get("complaint_red_flags") or []
             payload["linked_upi_ids"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "upi_id"]
             payload["linked_phones"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "phone"]
             payload["linked_bank_accounts"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "bank_acc"]
+            payload["linked_ifsc_codes"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "ifsc"]
             payload["linked_emails"] = [r["normalized_value"] for r in linked_rows if r["indicator_type"] == "email"]
 
             sec63_path = generate_section_63_bsa_certificate(payload)
@@ -1897,8 +2006,10 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 """
                 SELECT DISTINCT ON (c.id, i.normalized_value)
                     c.ncrp_complaint_id,
+                    c.raw_narrative,
                     e.original_url,
                     e.final_url,
+                    i.indicator_type,
                     i.normalized_value AS domain,
                     r.ai_website_type,
                     COALESCE(r.officer_final_category, r.ai_fraud_type) AS fraud_type,
@@ -1916,6 +2027,7 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                     r.payment_risk_pct,
                     r.risk_level,
                     r.ai_confidence,
+                    r.agent_trace,
                     e.record_hash,
                     r.officer_verification_status,
                     r.officer_remarks,
@@ -1936,9 +2048,30 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
             rows = cur.fetchall()
 
         records = []
+        from backend.app.scoring.risk_engine import score_complaint_risk
         for row in rows:
             pay_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["payment_red_flags"] or [])]
             web_flags = [f"{f['rule_id']}: {f['label']}" for f in (row["website_red_flags"] or [])]
+            tr = row.get("agent_trace") if isinstance(row.get("agent_trace"), list) else []
+            ld = (tr[-1].get("details") or {}) if tr else {}
+            if "complaint_risk_pct" in ld:
+                cmp_pct = ld.get("complaint_risk_pct", 0.0)
+            else:
+                cmp_pct = score_complaint_risk(row.get("raw_narrative") or "").get("complaint_risk_pct", 0.0)
+            se_exp = ld.get("score_explanation") if isinstance(ld.get("score_explanation"), dict) else {}
+            overall_pct = float(
+                ld.get("overall_pct")
+                if ld.get("overall_pct") is not None
+                else (
+                    se_exp.get("overall_pct")
+                    if se_exp.get("overall_pct") is not None
+                    else max(
+                        float(row.get("website_risk_pct") or 0.0),
+                        float(row.get("payment_risk_pct") or 0.0),
+                        float(cmp_pct or 0.0),
+                    )
+                )
+            )
             raw_rec = {
                 "Complaint ID": row["ncrp_complaint_id"],
                 "URL": row["original_url"],
@@ -1956,7 +2089,7 @@ def _build_consolidated_export(actor_id: Optional[str] = None, actor_role: Optio
                 "Suspicious Payment Indicator": "Yes" if row["suspicious_payment"] else "No",
                 "Payment Red Flags": f"{len(pay_flags)} | " + "; ".join(pay_flags),
                 "Website Red Flags": f"{len(web_flags)} | " + "; ".join(web_flags),
-                "Red-Flag Percentage": f"Web: {row['website_risk_pct']}% | Pay: {row['payment_risk_pct']}%",
+                "Red-Flag Percentage": f"Overall: {overall_pct}% (Web: {row['website_risk_pct']}% | Pay: {row['payment_risk_pct']}% | Cmp: {cmp_pct}%)",
                 "Risk Level": row["risk_level"],
                 "AI Confidence": row["ai_confidence"],
                 "Evidence Available": "Yes" if row["record_hash"] else "No",
@@ -2156,7 +2289,7 @@ def get_assessment_detail(
             cur.execute(
                 """
                 SELECT r.*, c.id AS complaint_uuid, c.ncrp_complaint_id, COALESCE(to_jsonb(c)->>'language_tag', to_jsonb(c)->>'language', to_jsonb(c)->>'detected_language', 'EN/TA/Tanglish') AS language_tag, c.raw_narrative,
-                       i.normalized_value AS domain, i.correlation_status,
+                       i.indicator_type, i.normalized_value AS domain, i.correlation_status,
                        e.original_url, e.final_url, e.http_status, e.redirect_chain,
                        e.capture_failure_reason, e.page_title, e.visible_text,
                        e.detected_elements, e.domain_intel,
@@ -2176,6 +2309,7 @@ def get_assessment_detail(
             if not row:
                 raise HTTPException(status_code=404, detail="Assessment not found")
             data = dict(row)
+            data["site_online"] = bool(data.get("http_status") is not None and not data.get("capture_failure_reason"))
             sp = data.get("screenshot_path")
             sp_name = os.path.basename(sp) if sp else None
             resolved_sp = (EVIDENCE_DIR / sp_name).resolve() if sp_name else None
@@ -2217,6 +2351,20 @@ def get_assessment_detail(
                 data["complaint_risk_pct"] = cr["complaint_risk_pct"]
                 data["complaint_risk_level"] = cr["complaint_risk_level"]
                 data["complaint_red_flags"] = cr["complaint_red_flags"]
+            se_det = data.get("score_explanation") if isinstance(data.get("score_explanation"), dict) else {}
+            data["overall_risk_pct"] = float(
+                last_details.get("overall_pct")
+                if last_details.get("overall_pct") is not None
+                else (
+                    se_det.get("overall_pct")
+                    if se_det.get("overall_pct") is not None
+                    else max(
+                        float(data.get("website_risk_pct") or 0.0),
+                        float(data.get("payment_risk_pct") or 0.0),
+                        float(data.get("complaint_risk_pct") or 0.0),
+                    )
+                )
+            )
             data["payment_labeled_indicators"] = (
                 last_details.get("payment_labeled_indicators")
                 or (data.get("payment_findings") or {}).get("labeled_indicators")

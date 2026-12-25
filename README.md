@@ -40,31 +40,32 @@ Kaaval-AI separates local station data and risk scoring from external browser ca
 4. **Official Threat Intelligence & Clear KPI Metrics (`backend/app/intelligence/threat_intel.py`, `backend/app/main.py`)**
    - Syncs `URLhaus`, `OpenPhish`, and `PhishTank` (plus local `TN_Police_Internal_Blocklist`) matching **full URLs** so one abused URL never blacklists an entire shared host (`pages.dev`, `github.io`, `workers.dev`, etc.).
    - Displays feed sync health/failures/unconfigured env notices in Tab 7 and separates **`Threat-feed URLs loaded`** (`threat_feed_urls_loaded`) from **`Feed-matched Indicators`** (`feed_matched_indicators`) in the dashboard KPIs.
-5. **Dual Website, Payment & Complaint Risk Scoring (`backend/app/scoring/risk_engine.py`, `payment_intel.py`)**
-   - Labels payment indicators by provenance (`complaint`, `page`, `qr`), preventing complaint-only mentions from triggering webpage payment rules.
-   - Keeps `complaint_risk_pct` (e.g., financial loss, OTP theft, payment IDs) separate from `website_risk_pct`, so offline pages accurately show website capture unavailable alongside honest complaint risk.
-   - Triggers `DOM_01` ("recently registered") only with real WHOIS creation dates, scores dynamic DNS hosting separately (`DOM_06`), escalates fake government impersonation + `.apk` downloads, and preserves `Under Monitoring` / `Previously Actioned` statuses backed by PostgreSQL.
-6. **Evidence Integrity, RBAC, Monitoring & Notices**
+5. **Unified Website, Payment & Complaint Risk Scoring (`backend/app/scoring/risk_engine.py`, `payment_intel.py`, `agents/workflow.py`)**
+   - `compute_overall_risk` combines Website, Payment, Complaint (`CMP_01–04`), and corroborated Threat-Feed signals consistently across Dashboard KPIs, Assessments Queue (`overall_risk_pct`), Case Detail (`overall_formula`), Consolidated Export, and Notices.
+   - Feed match alone (including on neutral pages with a bare login form and `0%` web/pay/complaint risk) stays `Low` and never proves fraud on its own, while money lost (`CMP_01`) + OTP/credential sharing (`CMP_02`) + feed match guarantees `High`/`Critical`.
+   - Non-website complaints (phone, UPI, Telegram/social, crypto wallet only) run `run_complaint_only_investigation`, receive `complaint_risk` + `payment_risk` + unified `risk_level`, and enter the review queue instead of showing `0%`.
+   - Labels payment indicators by provenance (`complaint`, `page`, `qr`), prevents scraped page helpline numbers from leaking into complaint risk, avoids false positives on benign delivery delays, `.gov.in` portal queries, and Tamil/English awareness advisories, and escalates fake government identity + `.apk` downloads.
+6. **Evidence-Bounded Notices, RBAC, Monitoring & Test Isolation**
+   - Draft legal notices (`backend/app/legal/doc_generator.py`) reflect only verified evidence: failed or non-website captures explicitly state the page was NOT verified (never claiming `"technical verification confirms"`), tag unverified allegations `[COMPLAINT-REPORTED]`, and include reported amount lost, UPI IDs, and bank accounts/IFSC from the complaint.
    - `evidence_vault` stores deterministic manifests, SHA-256 artifact digests, and monotonic append timestamps; `DELETE /api/complaints/{id}` redacts/archives complaints referenced by vaulted evidence so `GET /api/vault/verify-chain` remains `INTACT`.
    - Four Argon2id + Bearer RBAC roles (`admin`, `analyst`, `investigating_officer`, `nodal_officer`) with Redis token revocation, sliding-window rate limiting (`X-Real-IP` aware), and strict IO verification + Nodal Officer approval gates before DOCX/PDF notice generation.
+   - Dedicated isolated test stack (`docker-compose.test.yml`, project `kaaval-test`, `:13080`/`:18080`) guarded by fail-closed checks in `backend/app/db/test_guard.py` (`safe_truncate_test_db`, `safe_flush_test_redis`, `safe_clear_test_evidence_dir`).
 
 ---
 
 ## Automated Tests & Live Evaluation Summary
 
-- **Backend unit suite** (`docker run --rm --entrypoint python -v "${PWD}:/app" -w /app kaaval-ai-backend -m unittest discover -s backend/tests -v`): **`82 tests` passing** across security hardening, payment/QR rules, Phase 1/2 regressions, evidence manifests/notices, domain monitoring, threat feeds, and live-demo readiness.
+- **Backend unit suite** (`docker run --rm --entrypoint python -v "${PWD}:/app" -w /app kaaval-test-backend -m unittest discover -s backend/tests -v`): **`92 tests`** covering security hardening, payment/QR rules, Phase 1/2 regressions, evidence manifests/notices, domain monitoring, threat feeds, unified overall risk, non-website triage, benign FP reduction, and live-demo readiness.
 - **Frontend lint & production build**: `cd frontend && npm run lint && npm run build` (`oxlint` with `no-undef` enabled: `0 errors`, 7 pre-existing React hook/effect warnings; Vite production bundle builds cleanly).
-- **End-to-end 50-unseen-inputs evaluation (`feat/live-demo`, `http://127.0.0.1:3080`, `use_llm=false`)**:
-  - **Dataset composition**: 15 benign/edge cases (`.gov.in`/`.nic.in`/`.edu`/bank/awareness/delivery-dispute, semicolon CSV, Tamil CSV filename, DOCX, `< 3`-char tiny input `U12`) + 30 unseen multilingual fraud cases (EN/Tamil/Tanglish across `.invalid`, dynamic DNS, APK, obfuscated hosts, phone/UPI/crypto-only, CSV, PDF) + 5 live public OpenPhish/URLhaus URLs opened solely inside `kaaval_zone_b_sandbox`. (The 45 synthetic cases are explicitly synthetic; the 5 feed URLs are live public feed entries.)
-  - **Measured results** (49 accepted cases, `U12` rejected `HTTP 400`, total runtime `632.76s`, avg `12.42s`, max `331.47s` on `U47`):
-    - Strictly above Low (`score > 25%`): `TP=14`, `FP=1`, `FN=21`, `TN=13` (**Precision `93.3%`, Recall `40.0%`, FPR `7.1%`**).
-    - Including Medium threshold (`score >= 25%`): `TP=19`, `FP=3`, `FN=16`, `TN=11` (**Precision `86.4%`, Recall `54.3%`, FPR `21.4%`**).
-    - **Indicator extraction**: `35/35` (`100%`) of fraud/live-feed cases extracted `>= 2` indicators; `49/49` live jobs finished with zero pending/running stages and zero HTTP 5xx errors.
-  - **Honest gaps observed**:
-    - Non-web cases (`phone+UPI` or `Telegram+BTC` only) skip Zone B cleanly, and `/api/complaints` returns `0.0%` complaint risk when no `risk_assessments` row is created.
-    - Dead/`.invalid` domains yield `0%–21.7%` website risk (expected without fabricated captures), making overall flagging depend on explicit loss+OTP/UPI phrases in `complaint_risk_pct`.
-    - Neutral bare feed URLs without victim context (`U46–U50`) stayed `0%–19.1%` website risk by design because feed match alone (`COR_01`) cannot auto-convict without corroborating page signals.
-    - Benign commerce delivery delay (`U08`, `razorpay.com`) falsely triggered `complaint_risk_pct=35.0%` (`Medium`) while `website_risk_pct` stayed `0.0%` / `Benign/legitimate website`; benign `.gov.in` service (`U01`) and Tamil awareness (`U03`) also hit `25.0%` (`Medium`) under complaint-only heuristics.
+- **End-to-end 45-unseen-inputs evaluation (`feat/live-demo`, isolated `kaaval-test` stack `http://127.0.0.1:13080`, `use_llm=false`)**:
+  - **Dataset composition (distinct from all training/regression examples)**: 40 **synthetic** inputs (16 benign `.gov.in` portals, courier delays, billing receipts, Tamil/English awareness advisories, benign phone/UPI/Telegram; 24 unseen EN/Tamil/Tanglish web & non-website scams across phishing, APK, customs/arrest coercion, investment, UPI collect, Telegram tasks, crypto) + 5 **live** public threat-feed entries synced from `URLhaus`/`PhishTank`/`OpenPhish` (`1` neutral feed-only check, `1` corroborated feed+loss+OTP check, `3` live feed phishing URLs opened solely in `kaaval_test_zone_b_sandbox`).
+  - **Measured results across all 45 cases (`0` consistency mismatches across Queue, Detail, and Consolidated Export; `100%` of non-website fraud cases queued)**:
+    - At `>= 25%` (`Medium`+): `TP=21, FP=0, TN=17, FN=7` — **Precision `100.0%`, Recall `75.0%`, FPR `0.0%`, Accuracy `84.4%`** (Synthetic-only 40: **Precision `100.0%`, Recall `70.8%`, FPR `0.0%`, Accuracy `82.5%`**).
+    - At `>= 50%` (`High`+): `TP=16, FP=0, TN=17, FN=12` — **Precision `100.0%`, Recall `57.1%`, FPR `0.0%`, Accuracy `73.3%`** (Synthetic-only 40: **Precision `100.0%`, Recall `50.0%`, FPR `0.0%`, Accuracy `70.0%`**).
+    - **Feed checks**: Feed-only without corroboration stayed `Low` (`0.0%`); Feed + Rs 29,500 lost + OTP scored `Critical` (`85.0%`).
+  - **Honest gaps observed (`7` misses `@ >=25%`, plus `5` `Medium` frauds `@ >=50%`)**:
+    - Offline `.invalid` URLs combined with unseen phrasing variants absent from deterministic rules (`"squeezed"`, `"deceived ... routing"`, `"promised ... after ... payment"`, `"forced ... RTGS"`, `"demanding ... unlock fee"`, Tamil `"ஏமாந்தேன்"`, Tanglish `"deposit pannen ... block aagiduchu"`) stayed `Low` (`0.0%–12.1%`) when Ollama is off (`use_llm=false`).
+    - Five unseen frauds reached `Medium` (`25%–45%`) rather than `High` (`>=50%`) when only one or two deterministic rules fired (`"losing"`, `"emptied"`, `"திருடப்பட்டது"`, or single non-web scam motif).
 
 ---
 

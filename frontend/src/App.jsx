@@ -1478,7 +1478,7 @@ export default function App() {
                         <div className="row">
                           <strong style={{ fontSize: 13 }}>{a.domain}</strong>
                           <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            <span className={`badge ${a.risk_level}`}>{a.risk_level}</span>
+                            <span className={`badge ${a.risk_level}`}>{a.risk_level} ({a.overall_risk_pct ?? Math.max(a.website_risk_pct || 0, a.payment_risk_pct || 0, a.complaint_risk_pct || 0)}%)</span>
                             <button
                               type="button"
                               className="btn danger sm"
@@ -1502,7 +1502,11 @@ export default function App() {
                             Nodal: {a.nodal_approval_status || "Pending"}
                           </span>
                           <span className={`badge ${a.site_online ? "CAPTURED" : "FAILED_ACCESS"}`}>
-                            {a.site_online ? `HTTP ${a.http_status}` : a.capture_failure_reason || "Offline"}
+                            {a.site_online
+                              ? `HTTP ${a.http_status}`
+                              : (a.indicator_type && a.indicator_type !== "domain"
+                                ? `No website (${a.indicator_type})`
+                                : (a.capture_failure_reason || "Offline"))}
                           </span>
                           {a.under_monitoring && (
                             <span className="badge UNDER_MONITORING">Under Monitoring</span>

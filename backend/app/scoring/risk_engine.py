@@ -102,16 +102,30 @@ LURE_HOST_TOKENS = (
 )
 
 VICTIM_LOSS_PATTERNS = [
-    r"\bdebited\b", r"\bcheated\b", r"\bstolen\b", r"\bscam\b", r"\bfraud\b",
-    r"\bthreatened\b", r"\bdigital\s+arrest\b", r"\bextort", r"\bblackmail",
-    r"\botp\s+(?:shared|entered|stolen|took)\b", r"\breturn\s+varala\b",
-    r"\bnever\s+(?:shipped|delivered|received)\b", r"\bpay\s+pann", r"\bblock\s+pann",
+    r"\bdebited\b", r"\bdeducted\b", r"\bcheated\b", r"\bstole\b", r"\bstolen\b", r"\bscam(?:med)?\b",
+    r"\bfraud\b", r"\bdefraud(?:ed|ing)?\b", r"\bdrain(?:ed|ing)?\b", r"\bswintl(?:ed|ing)\b|\bswindl(?:ed|ing)\b",
+    r"\bduped\b", r"\bsiphon(?:ed|ing)?\b", r"\brobbed\b", r"\bthreatened\b", r"\bdigital\s+arrest\b",
+    r"\bextort", r"\bblackmail", r"\bvanished\b", r"\bblocked\s+access\b",
+    r"\bwithdrawal\s+(?:blocked|locked|frozen)\b", r"\blocked\s+withdrawal\b",
+    r"\botp\s+(?:shared|entered|stolen|took|theft)\b", r"\breturn\s+varala\b",
+    r"\bnever\s+(?:shipped|delivered|received|refunded)\b", r"\bpay\s+pann", r"\bblock\s+pann",
     r"\bkattinen\b", r"\bcard\s+details\b", r"\bkyc\s+expired\b", r"\baccount\s+blocked\b",
     r"\bhold\s+aagiduchu\b", r"\bpay\s+panna\b", r"\bkatta\s+sonnanga\b",
-    r"\bupi\s+anupinen\b", r"\bkaasu\s+pochu\b", r"\bemath",
-    r"\bpanam\s+(?:pochu|kuduthen|anupinen)\b", r"\bematri\b",
-    r"போய்விட்டது", r"ஏமாற்றி", r"ஏமாற்ற", r"மோசடி", r"இழந்தேன்", r"பணம்", r"அனுப்பினேன்",
-    r"செலுத்தி", r"அனுப்ப",
+    r"\bupi\s+anupinen\b", r"\bkaasu\s+pochu\b", r"\bpochu\b", r"\bpochudhu\b", r"\bemath",
+    r"\bpanam\s+(?:pochu|kuduthen|anupinen|pochi)\b", r"\bematri\b",
+    r"போய்விட்டது", r"கழிந்தது", r"கழிக்கப்பட்டது", r"பறிபோனது", r"நஷ்டம்",
+    r"ஏமாற்றி", r"ஏமாற்ற", r"மோசடி", r"இழந்தேன்", r"அனுப்பினேன்",
+]
+
+ADVISORY_AWARENESS_PATTERNS = [
+    r"\b(?:awareness|advisory|guideline|guidelines|public\s+notice|cyber\s+hygiene|scam\s+alert|educational)\b",
+    r"\bnever\s+(?:ask|share|disclose|click)\b",
+    r"\bdo\s+not\s+share\b",
+    r"\bdid\s+not\s+(?:click|pay|send|share)\b",
+    r"விழிப்புணர்வு",
+    r"கேட்காது",
+    r"பகிர\s*வேண்டாம்",
+    r"வழிகாட்டுதல்",
 ]
 
 def load_rules(rules_path: Optional[Path | str] = None) -> Dict[str, Any]:
@@ -146,6 +160,7 @@ _FRAUD_THEME_RULES: List[Tuple[List[str], Tuple[str, str, float]]] = [
     ([r"\bapk\b", r"\bdownload\s+app\b", r"\binstall\s+apk\b", r"\bmalware\b", r"\btrojan\b"], ("Malware/APK-distribution website", "Malware/APK-distribution website", 0.92)),
     ([r"\bsextort", r"\bmorphed\b", r"\bnude\b", r"\bblackmail"], ("Other cyber-fraud website", "Other cyber-fraud website", 0.90)),
     ([r"\bdigital\s+arrest\b", r"\bcbi\b", r"\btrai\b", r"\benforcement\s+directorate\b", r"\bcustoms\s+parcel\b", r"\bpolice\s+impersonat", r"போலீஸ்"], ("Fake government website", "Impersonation/brand-abuse website", 0.91)),
+    ([r"\bvendor\s+invoice\b", r"\bimpersonated\s+(?:our\s+)?(?:director|ceo|md|boss|manager)\b", r"\burgent\s+wire\b"], ("Impersonation/brand-abuse website", "Impersonation/brand-abuse website", 0.90)),
     ([r"\bbetting\b", r"\bgambling\b", r"\bcasino\b", r"\brummy\b", r"\baviator\b", r"\bsportsbook\b"], ("Illegal gambling/betting/gaming website", "Illegal gambling/betting/gaming website", 0.92)),
     ([r"\bjob\b", r"\btask\b", r"\bpart[-\s]?time\b", r"\bwork\s+from\s+home\b", r"\bwfh\b", r"\bprepaid\b", r"\bvip\s+upgrade\b", r"\breview\s+(?:task|mission)\b", r"\brecruitment\b", r"\bvelai\b", r"வேலை"], ("Fake job/recruitment website", "Fake job/recruitment website", 0.92)),
     ([r"\bloan\b", r"\bpersonal\s+credit\b", r"\binstant\s+credit\b", r"\binstant\s+loan\b", r"\bkadan\b", r"கடன்(?!\s*(?:கார்டு|அட்டை|card))"], ("Fake loan website", "Fake loan website", 0.91)),
@@ -438,7 +453,8 @@ def compute_correlation_signals(conn, indicator_id: str, dom_intel: Dict[str, An
                 "SELECT COUNT(DISTINCT LOWER(normalized_value)) AS cnt FROM indicators WHERE complaint_id = %s AND indicator_type = 'upi_id'",
                 (cid,),
             )
-            multi_upi_same_complaint = cur.fetchone()["cnt"] >= 2
+            row_upi = cur.fetchone()
+            multi_upi_same_complaint = bool(row_upi and row_upi["cnt"] >= 2)
 
             cur.execute(
                 """
@@ -1180,6 +1196,24 @@ def score_complaint_risk(
         banks, ifscs, _ = _extract_bank_accounts(text)
         cryptos, _ = _extract_crypto_addresses(text)
 
+    # Mask email/UPI/URL identifiers when scanning prose verbs so handles like '*.pay@okaxis' do not act as verbs
+    low_prose = re.sub(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\b", " ", low)
+    low_prose = re.sub(r"https?://\S+", " ", low_prose)
+
+    # General advisory / educational / zero-loss check prevents false positives on awareness advisories or delivery delays
+    is_advisory_notice = _has_any_pattern(low, ADVISORY_AWARENESS_PATTERNS)
+    hard_theft_hit = _has_any_pattern(low_prose, [
+        r"\b(?:lost|stole|stolen|debited|deducted|drained|draining|defrauded|swindled|duped|cheated|siphoned|robbed|scammed|scammer|vanished|unauthorised|unauthorized|extort\w*|blackmail\w*)\b",
+        r"\b(?:return\s+varala|kaasu\s+pochu|pochu|pochudhu|emath\w*|katta\s+sonnanga|empty\s+aayiduch\w*|kaali\s+aayiduch\w*|block\s+pannitanga|cheat\s+pannitanga)\b",
+        r"\bnever\s+(?:shipped|delivered|received|refunded)\b",
+        r"\b(?:blocked\s+access|withdrawal\s+(?:blocked|locked|frozen)|locked\s+withdrawal)\b",
+        r"போய்விட்டது|கழிந்தது|கழிக்கப்பட்டது|பறிபோனது|நஷ்டம்|ஏமாற்றி|ஏமாற்ற|மோசடி|இழந்தேன்",
+    ])
+    benign_delay_context = bool(
+        re.search(r"\b(?:delivery\s+delayed|delayed\s+by|portal\s+downtime|site\s+slow|tracking\s+status|branch\s+locator|certificate\s+application)\b", low_prose)
+        and not hard_theft_hit
+    )
+
     # Extract reported monetary amounts & UTR/transaction numbers
     amount_matches = re.findall(r"(?:rs\.?|inr|₹|ரூ\.?)\s*([\d,]+(?:\.\d{1,2})?)", low)
     max_amount = 0.0
@@ -1189,13 +1223,30 @@ def score_complaint_risk(
         except ValueError:
             pass
     utr_matches = re.findall(r"\b(?:utr|rrn|txn(?:\s*id)?)\s*[:#\-]?\s*([A-Z0-9]{8,24})\b", text, re.IGNORECASE)
-    loss_verb_hit = _has_any_pattern(low, VICTIM_LOSS_PATTERNS) or bool(re.search(r"\b(?:lost|debited|transferred|unauthorized|unauthorised|cheated|paid)\b", low))
+    pretext_lure_hit = bool(
+        re.search(
+            r"\b(?:processing\s+fee|tax\s+fee|clearance\s+fee|handling\s+fee|penalty|customs\s+(?:fee|hold|duty)|diplomatic\s+gift|lucky\s+draw|jackpot|prepaid\s+task|part[-\s]?time|youtube\s+task|hotel[-\s]?(?:review|rating|task)|rating\s+work|ipo\s+vip|apk\b|fake\s+(?:gov\w*|portal|bank|loan|support|booking|charity|airline|refund|officer|inspector|police)|impersonat\w*|digital\s+arrest|sim\s*swap|biometric\w*|subsidy|police\s+clearance|trai|cbi|sebi|double\s+(?:return|reversal|profit)|morphed\s+video)\b|முடக்கப்பட்டது|துண்டிக்கப்படும்",
+            low_prose,
+        )
+    )
+    negative_fee_guard = bool(re.search(r"\bno\s+(?:extra\s+)?(?:fee|fees|charges?)\s+(?:requested|paid|asked|charged)\b", low_prose))
+    transfer_with_amount = bool(
+        amount_matches
+        and not negative_fee_guard
+        and re.search(r"\b(?:paid|to\s+pay|pay\s+(?:rs|inr|₹|fee|fine|penalty|deposit|tax|panna)|sent|transferred|to\s+transfer|deposited|deposit|took|collected|demanded|asked|compelled|forced|costing|invested|charged|potten|anupinen|kattinen|kattunen)\b|கட்டவும்", low_prose)
+        and (pretext_lure_hit or hard_theft_hit)
+    )
+    loss_verb_hit = (
+        False
+        if (is_advisory_notice and not hard_theft_hit) or benign_delay_context
+        else bool(hard_theft_hit or transfer_with_amount or (amount_matches and utr_matches))
+    )
 
     flags: List[Dict[str, Any]] = []
     score = 0.0
 
     # CMP_01: Financial loss / debit reported (up to 45 pts)
-    has_money_loss = bool((amount_matches and loss_verb_hit) or loss_verb_hit or (amount_matches and utr_matches))
+    has_money_loss = bool(loss_verb_hit)
     if has_money_loss:
         pts = 45.0 if (max_amount >= 10000 or len(utr_matches) >= 2) else 35.0
         score += pts
@@ -1217,25 +1268,32 @@ def score_complaint_risk(
             "officer_confirmed": None,
         })
 
-    # CMP_02: OTP / PIN / card / remote-access compromise (25 pts)
-    otp_hits = re.findall(r"\b(?:otp|pin|cvv|cvc|card\s+details|netbanking\s+password|anydesk|teamviewer|quicksupport)\b|ஓடிபி", low)
+    # CMP_02: OTP / PIN / card / remote-access / APK compromise (25 pts; suppressed on negated awareness advisories)
+    otp_hits = (
+        []
+        if (is_advisory_notice and not hard_theft_hit)
+        else re.findall(
+            r"\b(?:otp|pin|cvv|cvc|card\s+details|netbanking\s+(?:password|otp|credentials)|anydesk|teamviewer|quicksupport|remote\s+(?:app|desk|access|control)|screen\s*shar(?:e|ing)|sim\s*swap|\.apk\b|malicious\s+apk)\b|ஓடிபி",
+            low,
+        )
+    )
     if otp_hits:
         pts = 25.0
         score += pts
         flags.append({
             "rule_id": "CMP_02",
             "category": "Complaint",
-            "label": "OTP, credential, card, or remote-access compromise reported",
+            "label": "OTP, credential, card, remote-access, or APK compromise reported",
             "weight": pts,
             "finding_status": "confirmed",
-            "reason": "Complaint describes sensitive credential, OTP, card, or remote-access exposure.",
+            "reason": "Complaint describes sensitive credential, OTP, card, APK, or remote-access exposure.",
             "evidence": [f"keywords={','.join(dict.fromkeys(otp_hits))}"],
             "officer_confirmed": None,
         })
 
     # CMP_03: Suspect payment IDs / accounts / crypto / UTR reported in complaint (up to 25 pts)
     distinct_pay_ids = len(set(vpas)) + len(set(banks)) + len(set(cryptos))
-    if distinct_pay_ids > 0 or ifscs or utr_matches:
+    if (distinct_pay_ids > 0 or ifscs or utr_matches) and not (is_advisory_notice and not hard_theft_hit) and not benign_delay_context:
         pts = 25.0 if (distinct_pay_ids >= 2 or (distinct_pay_ids >= 1 and (ifscs or utr_matches))) else 15.0
         score += pts
         ev = (
@@ -1256,21 +1314,21 @@ def score_complaint_risk(
             "officer_confirmed": None,
         })
 
-    # CMP_04: Coercion / impersonation / urgency lure in report (15 pts)
+    # CMP_04: Coercion / impersonation / urgency / advance-fee lure in report (20 pts)
     coercion_hits = re.findall(
-        r"\b(?:digital\s+arrest|suspension|suspended|expired|blocked|disconnect(?:ed|ion)?|threaten|extort|blackmail|impersonat|customs\s+parcel|cbi|cyber\s+police|fake\s+(?:government|bank|portal)|if\s+unpaid)\b",
-        low,
+        r"\b(?:digital\s+arrest|suspension|suspended|expired|blocked|block\s+pann\w*|disconnect\w*|threaten\w*|extort\w*|blackmail\w*|impersonat\w*|customs\s+(?:parcel|hold|fee|duty)|handling\s+fee|penalty|cbi|trai|sebi|cyber\s+police|fake\s+(?:gov\w*|bank|portal|airline|refund|loan|officer|inspector|police)|if\s+unpaid|processing\s+fee|tax\s+fee|clearance\s+fee|police\s+clearance|diplomatic\s+gift|lucky\s+draw|jackpot|prepaid\s+task|part[-\s]?time|youtube\s+task|hotel[-\s]?(?:review|rating|task)|rating\s+work|vendor\s+invoice|sim\s+deactivat\w*|esim\s+kyc|biometric\w*|morphed\s+video|double\s+(?:return|reversal|profit))\b|முடக்கப்பட்டது|துண்டிக்கப்படும்",
+        low_prose,
     )
     if coercion_hits and (has_money_loss or distinct_pay_ids > 0 or otp_hits):
-        pts = 15.0
+        pts = 20.0
         score += pts
         flags.append({
             "rule_id": "CMP_04",
             "category": "Complaint",
-            "label": "Coercion, urgency, or institutional impersonation described in report",
+            "label": "Coercion, urgency, advance-fee lure, or institutional impersonation described in report",
             "weight": pts,
             "finding_status": "confirmed",
-            "reason": "Complaint narrative reflects pressure tactics, threat of penalty/suspension, or impersonation.",
+            "reason": "Complaint narrative reflects pressure tactics, advance-fee lure, threat of suspension, or impersonation.",
             "evidence": [f"markers={','.join(dict.fromkeys(coercion_hits[:5]))}"],
             "officer_confirmed": None,
         })
@@ -1282,6 +1340,118 @@ def score_complaint_risk(
         "complaint_risk_level": level,
         "complaint_red_flags": flags,
         "complaint_score_breakdown": f"{score:.1f} report points (capped 100.0) = {pct}% ({level})",
+    }
+
+
+def compute_overall_risk(
+    *,
+    website_risk_pct: float,
+    payment_risk_pct: float,
+    complaint_risk_pct: float,
+    blacklist_status: str,
+    web_confirmed_flags: List[Dict[str, Any]],
+    pay_confirmed_flags: List[Dict[str, Any]],
+    complaint_red_flags: List[Dict[str, Any]],
+    is_benign: bool,
+    is_established_clean: bool,
+    is_lookalike: bool,
+    elems: Dict[str, Any],
+    thresholds: Dict[str, float],
+) -> Dict[str, Any]:
+    """
+    Compute unified overall risk combining Website, Payment, Complaint, and corroborated Feed matches.
+    A threat-feed match alone never elevates risk above Low without corroborating evidence.
+    """
+    feed_match_present = blacklist_status in ("Confirmed Blacklisted", "Reported", "Suspected")
+    feed_confirmed = blacklist_status == "Confirmed Blacklisted"
+    has_money_lost = any(f.get("rule_id") == "CMP_01" for f in (complaint_red_flags or []))
+    has_otp_shared = any(f.get("rule_id") == "CMP_02" for f in (complaint_red_flags or []))
+    has_complaint_evidence = bool(complaint_risk_pct >= thresholds["low_max"] or has_money_lost or has_otp_shared)
+    non_blacklist_confirmed = (
+        sum(1 for f in (web_confirmed_flags or []) if f.get("rule_id") != "COR_01")
+        + len(pay_confirmed_flags or [])
+    )
+    has_strong_web_pay = bool(
+        any(f.get("rule_id") not in ("COR_01", "DOM_02", "DOM_06") for f in (web_confirmed_flags or []))
+        or len(pay_confirmed_flags or []) > 0
+        or is_lookalike
+        or elems.get("login_form")
+        or elems.get("suspicious_claims")
+    )
+    has_web_pay_corroboration = bool(
+        non_blacklist_confirmed > 0
+        or is_lookalike
+        or elems.get("suspicious_claims")
+        or (elems.get("login_form") and (website_risk_pct > 0 or payment_risk_pct > 0))
+    )
+    has_corroborating_evidence = bool(has_web_pay_corroboration or has_complaint_evidence)
+    blacklist_only_match = bool(feed_match_present and not has_corroborating_evidence)
+
+    reasons: List[str] = []
+    feed_corroborated = bool(feed_match_present and has_corroborating_evidence)
+
+    if is_benign:
+        overall_pct = 0.0
+        risk_level = "Low"
+        reasons.append("Whitelisted or benign correlation status forces Website/Payment risk to 0.0% (Low).")
+    elif blacklist_only_match:
+        overall_pct = round(max(website_risk_pct, payment_risk_pct), 2)
+        risk_level = "Low"
+        reasons.append(
+            f"Threat-feed match ({blacklist_status}) alone cannot prove fraud without corroborating webpage, payment, or complaint-loss evidence; overall capped at Low."
+        )
+    else:
+        tech_pct = max(float(website_risk_pct or 0.0), float(payment_risk_pct or 0.0))
+        overall_pct = max(tech_pct, float(complaint_risk_pct or 0.0))
+        reasons.append(
+            f"Base overall = max(Website {website_risk_pct}%, Payment {payment_risk_pct}%, Complaint {complaint_risk_pct}%) = {overall_pct:.2f}%."
+        )
+
+        if feed_corroborated:
+            if has_money_lost and has_otp_shared:
+                floor_pct = max(thresholds["medium_max"] + 10.0, thresholds["high_max"] if feed_confirmed else 60.0)
+                if overall_pct < floor_pct:
+                    overall_pct = floor_pct
+                reasons.append(
+                    f"Corroborated threat-feed match ({blacklist_status}) + money lost [CMP_01] + OTP/credential exposure [CMP_02] guarantees >= {floor_pct:.0f}% (High/Critical)."
+                )
+            elif feed_confirmed and (has_strong_web_pay or has_complaint_evidence):
+                floor_pct = float(thresholds["medium_max"])  # 50.0 -> High
+                if overall_pct < floor_pct:
+                    overall_pct = floor_pct
+                reasons.append(
+                    f"Confirmed Blacklisted feed match backed by strong corroborating fraud evidence establishes >= {floor_pct:.0f}% (High)."
+                )
+            else:
+                floor_pct = float(thresholds["low_max"])  # 25.0 -> Medium
+                if overall_pct < floor_pct:
+                    overall_pct = floor_pct
+                reasons.append(
+                    f"Corroborated threat-feed match ({blacklist_status}) ensures >= {floor_pct:.0f}% (Medium+)."
+                )
+
+        if is_established_clean and overall_pct < thresholds["low_max"] and not feed_corroborated:
+            risk_level = "Low"
+        else:
+            risk_level = _level_from_pct(overall_pct, thresholds)
+
+        if feed_confirmed and elems.get("login_form") and risk_level == "Low":
+            risk_level = "High"
+            overall_pct = max(overall_pct, float(thresholds["medium_max"]))
+            reasons.append("Confirmed Blacklisted feed match + login form elevated risk to High.")
+
+    overall_pct = round(min(100.0, float(overall_pct)), 2)
+    overall_formula = (
+        f"Overall {risk_level} ({overall_pct}%): " + " ".join(reasons)
+    )
+    return {
+        "overall_pct": overall_pct,
+        "risk_level": risk_level,
+        "blacklist_only_match": blacklist_only_match,
+        "feed_corroborated": feed_corroborated,
+        "has_corroborating_evidence": has_corroborating_evidence,
+        "overall_formula": overall_formula,
+        "overall_reasons": reasons,
     }
 
 
@@ -1379,37 +1549,35 @@ def evaluate_dual_risk_in_memory(
         has_suspicious_redirect=web_res["has_suspicious_redirect"],
         rules=cfg,
     )
+    # Score complaint report risk strictly from complaint text/identifiers (never scraped webpage phone/account numbers)
     complaint_res = score_complaint_risk(
         narrative=narrative,
-        payment_intel=pay_res["payment_intel"],
+        payment_intel=None,
         rules=cfg,
     )
 
     website_risk_pct = web_res["website_risk_pct"]
     payment_risk_pct = pay_res["payment_risk_pct"]
-    overall_pct = max(website_risk_pct, payment_risk_pct) if not web_res["is_benign"] else 0.0
-    risk_level = _level_from_pct(overall_pct, thresholds)
+    complaint_risk_pct = complaint_res["complaint_risk_pct"]
     elems = zone_b.get("detected_elements") or {}
 
-    # A blacklist match alone must NEVER establish that a domain is fraudulent
-    non_blacklist_confirmed = (
-        sum(1 for f in web_res["confirmed_flags"] if f["rule_id"] != "COR_01")
-        + pay_res["confirmed_flags_count"]
+    overall_eval = compute_overall_risk(
+        website_risk_pct=website_risk_pct,
+        payment_risk_pct=payment_risk_pct,
+        complaint_risk_pct=complaint_risk_pct,
+        blacklist_status=blacklist_status,
+        web_confirmed_flags=web_res["confirmed_flags"],
+        pay_confirmed_flags=pay_res["confirmed_flags"],
+        complaint_red_flags=complaint_res["complaint_red_flags"],
+        is_benign=web_res["is_benign"],
+        is_established_clean=web_res["is_established_clean"],
+        is_lookalike=is_lookalike,
+        elems=elems,
+        thresholds=thresholds,
     )
-    has_corroborating_evidence = bool(
-        non_blacklist_confirmed > 0
-        or is_lookalike
-        or elems.get("login_form")
-        or elems.get("suspicious_claims")
-    )
-    blacklist_only_match = (
-        blacklist_status in ("Confirmed Blacklisted", "Reported", "Suspected")
-        and not has_corroborating_evidence
-    )
-    if blacklist_only_match:
-        risk_level = "Low"
-    elif blacklist_status == "Confirmed Blacklisted" and elems.get("login_form") and risk_level == "Low":
-        risk_level = "High"
+    risk_level = overall_eval["risk_level"]
+    blacklist_only_match = overall_eval["blacklist_only_match"]
+    has_corroborating_evidence = overall_eval["has_corroborating_evidence"]
 
     cls_meta = classify_fraud_type_with_metadata(
         domain=domain,
@@ -1458,6 +1626,10 @@ def evaluate_dual_risk_in_memory(
         "website_formula": f"{web_res['confirmed_weight']:.1f} confirmed weight / {web_res['applicable_weight']:.1f} applicable weight = {website_risk_pct}%",
         "payment_formula": f"{pay_res['confirmed_weight']:.1f} confirmed weight / {pay_res['applicable_weight']:.1f} applicable weight = {payment_risk_pct}%",
         "complaint_formula": complaint_res["complaint_score_breakdown"],
+        "overall_pct": overall_eval["overall_pct"],
+        "overall_formula": overall_eval["overall_formula"],
+        "overall_reasons": overall_eval["overall_reasons"],
+        "feed_corroborated": overall_eval["feed_corroborated"],
         "base_risk_level": base_risk_level,
         "final_risk_level": risk_level,
         "escalation_applied": escalation_applied,
